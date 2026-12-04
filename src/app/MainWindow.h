@@ -1,0 +1,27 @@
+//
+// Created by sanek on 05/12/2026.
+//
+
+#pragma once
+#include <QMainWindow>
+
+class ProjectView;
+class EditorTabs;
+class QCloseEvent;
+class QLabel;
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    explicit MainWindow(QWidget *parent = nullptr);
+protected:
+    void closeEvent(QCloseEvent *event) override;
+private:
+    void openFolder(const QString &path);
+
+    void updateCursorPos();
+    QLabel *m_cursorPos;
+
+    ProjectView *m_project = nullptr;
+    EditorTabs *m_tabs = nullptr;
+};

@@ -1,0 +1,33 @@
+[Setup]
+AppId={{c407a245-4aea-4eab-b568-bdf4ab4463ab}
+AppName=@PROJECT_NAME@
+AppVersion=@PROJECT_VERSION@
+DefaultDirName={autopf}\@PROJECT_NAME@
+DefaultGroupName=@PROJECT_NAME@
+OutputDir=@INSTALLER_OUTPUT_DIR@
+OutputBaseFilename=@PROJECT_NAME@-@PROJECT_VERSION@-setup
+Compression=lzma2
+SolidCompression=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequiredOverridesAllowed=dialog
+UninstallDisplayIcon={app}\ide.exe
+WizardStyle=modern
+
+[Languages]
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "en"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "@INSTALLER_SOURCE_DIR@\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\@PROJECT_NAME@"; Filename: "{app}\ide.exe"
+Name: "{group}\{cm:UninstallProgram,@PROJECT_NAME@}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\@PROJECT_NAME@"; Filename: "{app}\ide.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\ide.exe"; Description: "{cm:LaunchProgram,@PROJECT_NAME@}"; Flags: nowait postinstall skipifsilent
