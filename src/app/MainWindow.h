@@ -9,6 +9,10 @@ class ProjectView;
 class EditorTabs;
 class QCloseEvent;
 class QLabel;
+class QStackedWidget;
+
+class WelcomePage;
+class FindBar;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -20,8 +24,17 @@ private:
     void openFolder(const QString &path);
 
     void updateCursorPos();
-    QLabel *m_cursorPos;
+    QLabel *m_cursorPos = nullptr;
 
     ProjectView *m_project = nullptr;
     EditorTabs *m_tabs = nullptr;
+
+    void chooseFolder();
+    void showWelcome();
+    void closeProject();
+    WelcomePage *m_welcome = nullptr;
+    QStackedWidget *m_stack = nullptr;
+
+    FindBar *m_findBar = nullptr;
+    QWidget *m_editorArea = nullptr;
 };

@@ -2,7 +2,6 @@
 
 #include "EditorWidget.h"
 
-#include <QFile>
 #include <QFileInfo>
 #include <QMessageBox>
 
@@ -29,18 +28,12 @@ void EditorTabs::openFile(const QString &path) {
         return;
     }
 
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        QMessageBox::warning(this, "Error", "Cannot open " + path);
-        return;
-    }
-
     auto *editor = new EditorWidget;
     if (!editor->load(path)) {
+        QMessageBox::warning(this, "Error", "Cannot open " + path);
         delete editor;
         return;
     }
-    editor->setProperty("filePath", path);
 
     int index = addTab(editor, QFileInfo(path).fileName());
     setTabToolTip(index, path);
@@ -63,7 +56,8 @@ void EditorTabs::closeTab(int index) {
     if (editor && !confirmClose(editor))
         return;
 
-    m_openFiles.remove(w->property("filePath").toString());
+    if (editor)
+        m_openFiles.remove(editor->filePath());
     removeTab(index);
     w->deleteLater();
 }
@@ -94,4 +88,14 @@ bool EditorTabs::closeAll() {
             return false;
     }
     return true;
+}
+
+void EditorTabs::removeAll()
+{
+    while (count() > 0) {
+        QWidget *w = widget(0);
+        removeTab(0);
+        w->deleteLater();
+    }
+    m_openFiles.clear();
 }

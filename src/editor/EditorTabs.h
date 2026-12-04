@@ -12,6 +12,7 @@ public:
     void openFile(const QString &path);
     void saveCurrent();
     bool closeAll();
+    void removeAll();
     EditorWidget *currentEditor() const;
 
 signals:

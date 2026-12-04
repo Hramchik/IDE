@@ -6,7 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Quick QuickWidgets)
+qt_policy(SET QTP0001 NEW)
+qt_policy(SET QTP0004 NEW)
 
 add_executable(ide WIN32
         src/main.cpp
@@ -18,10 +20,24 @@ add_executable(ide WIN32
         src/editor/EditorTabs.h
         src/project/ProjectView.cpp
         src/project/ProjectView.h
+        src/app/WelcomePage.cpp
+        src/app/WelcomePage.h
+        src/app/RecentProjectsModel.cpp
+        src/app/RecentProjectsModel.h
+        src/editor/FindBar.cpp
+        src/editor/FindBar.h
 )
-set_target_properties(ide PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-target_link_libraries(ide PRIVATE Qt6::Widgets)
+qt_add_qml_module(ide
+        URI IDE
+        VERSION 1.0
+        QML_FILES src/qml/WelcomePage.qml
+)
+target_link_libraries(ide PRIVATE Qt6::Widgets Qt6::Quick Qt6::QuickWidgets)
+
+set_target_properties(ide PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+target_compile_definitions(ide PRIVATE IDE_VERSION="${PROJECT_VERSION}")
+target_compile_options(ide PRIVATE -Wall -Wextra)
 
 if(WIN32)
     set(_qt_bin "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_BINS}")
@@ -31,8 +47,7 @@ if(WIN32)
     add_custom_command(TARGET ide POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
             -t $<TARGET_FILE_DIR:ide> $<TARGET_RUNTIME_DLLS:ide>
-            COMMAND "${WINDEPLOYQT}" --no-translations --no-system-d3d-compiler
-            --no-opengl-sw "$<TARGET_FILE:ide>"
+            COMMAND "${WINDEPLOYQT}" --no-translations --no-system-d3d-compiler --no-opengl-sw --qmldir "${CMAKE_SOURCE_DIR}/src/qml" "$<TARGET_FILE:ide>"
             COMMAND ${CMAKE_COMMAND}
             -DEXE=$<TARGET_FILE:ide>
             "-DSEARCH_DIRS=${_qt_bin}\;${_cxx_bin}"
