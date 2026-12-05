@@ -1,0 +1,7 @@
+{
+  "id": "cpp",
+  "name": "C++",
+  "grammar": "cpp",
+  "inherits": "c",
+  "extensions": ["cpp", "cc", "cxx", "c++", "h", "hh", "hpp", "hxx", "ipp", "inl"]
+}

@@ -1,4 +1,7 @@
 #pragma once
+
+#include "../languages/Theme.h"
+
 #include <QTabWidget>
 #include <QHash>
 
@@ -14,6 +17,7 @@ public:
     bool closeAll();
     void removeAll();
     EditorWidget *currentEditor() const;
+    void setTheme(const Theme &theme);
 
 signals:
     void cursorPositionChanged();
@@ -23,4 +27,5 @@ private:
     bool confirmClose(EditorWidget *editor);
 
     QHash<QString, QWidget*> m_openFiles;
+    Theme m_theme;
 };

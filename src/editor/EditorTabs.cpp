@@ -1,6 +1,8 @@
 #include "EditorTabs.h"
 
 #include "EditorWidget.h"
+#include "TreeSitterHighlighter.h"
+#include "../languages/LanguageRegistry.h"
 
 #include <QFileInfo>
 #include <QMessageBox>
@@ -34,6 +36,9 @@ void EditorTabs::openFile(const QString &path) {
         delete editor;
         return;
     }
+
+    if (const Language *language = LanguageRegistry::instance().forFile(path))
+        new TreeSitterHighlighter(editor->document(), *language, m_theme);
 
     int index = addTab(editor, QFileInfo(path).fileName());
     setTabToolTip(index, path);
@@ -98,4 +103,15 @@ void EditorTabs::removeAll()
         w->deleteLater();
     }
     m_openFiles.clear();
+}
+
+void EditorTabs::setTheme(const Theme &theme) {
+    m_theme = theme;
+    for (int i = 0; i < count(); ++i) {
+        auto *editor = qobject_cast<EditorWidget *>(widget(i));
+        if (!editor)
+            continue;
+        if (auto *highlighter = editor->document()->findChild<TreeSitterHighlighter *>())
+            highlighter->setTheme(m_theme);
+    }
 }

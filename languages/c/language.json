@@ -1,0 +1,6 @@
+{
+  "id": "c",
+  "name": "C",
+  "grammar": "c",
+  "extensions": ["c"]
+}

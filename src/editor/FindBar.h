@@ -19,7 +19,10 @@ protected:
 
 private:
     void find(bool backward);
+    void replaceOne();
+    void replaceAll();
 
     EditorTabs *m_tabs;
     QLineEdit *m_input;
+    QLineEdit *m_replaceInput;
 };

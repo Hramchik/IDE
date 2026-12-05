@@ -1,0 +1,17 @@
+{
+  "name": "Dark",
+  "syntax": {
+    "keyword": "#cf8e6d",
+    "variable.builtin": "#cf8e6d",
+    "constant.builtin": "#cf8e6d",
+    "type.builtin": "#cf8e6d",
+    "string": "#6aab73",
+    "number": "#2aacb8",
+    "constant": "#c77dbb",
+    "property": "#c77dbb",
+    "comment": "#7a7e85",
+    "function": "#56a8f5",
+    "function.special": "#b3ae60",
+    "type": "#16baac"
+  }
+}

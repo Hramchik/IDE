@@ -9,8 +9,15 @@
 #include "../editor/EditorWidget.h"
 #include "../editor/FindBar.h"
 #include "../project/ProjectView.h"
+#include "../plugins/LuaEngine.h"
+#include "../languages/Theme.h"
+#include "../languages/ThemeImport.h"
 
 #include <QMenuBar>
+#include <QJsonDocument>
+#include <QMessageBox>
+#include <QSaveFile>
+#include <QFileInfo>
 #include <QMenu>
 #include <QAction>
 #include <QFileDialog>
@@ -22,6 +29,8 @@
 #include <QTextCursor>
 #include <QStackedWidget>
 #include <QVBoxLayout>
+#include <QCoreApplication>
+
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     setWindowTitle("IDE");
@@ -41,6 +50,19 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     QAction *closeProjectAction = fileMenu->addAction("Close Project");
     connect(closeProjectAction, &QAction::triggered, this, &MainWindow::closeProject);
+    QAction *importThemeAction = fileMenu->addAction("Import Theme...");
+    connect(importThemeAction, &QAction::triggered, this, &MainWindow::importTheme);
+    QMenu *themeMenu = fileMenu->addMenu("Theme");
+    connect(themeMenu, &QMenu::aboutToShow, this, [this, themeMenu] {
+        themeMenu->clear();
+        const QString current = QSettings().value("editor/theme", "dark").toString();
+        for (const QString &name : Theme::available()) {
+            QAction *action = themeMenu->addAction(name);
+            action->setCheckable(true);
+            action->setChecked(name == current);
+            connect(action, &QAction::triggered, this, [this, name] { applyTheme(name); });
+        }
+    });
     fileMenu->addSeparator();
     QAction *quit = fileMenu->addAction("Exit");
     connect(quit, &QAction::triggered, this, &QWidget::close);
@@ -50,6 +72,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     m_tabs = new EditorTabs;
 
+    const QString themeName = QSettings().value("editor/theme", "dark").toString();
+    m_tabs->setTheme(Theme::load(Theme::findFile(themeName)));
     m_findBar = new FindBar(m_tabs);
     m_editorArea = new QWidget;
     auto *editorLayout = new QVBoxLayout(m_editorArea);
@@ -87,6 +111,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         openFolder(last);
     else
         showWelcome();
+
+    m_lua = new LuaEngine(this);
+    connect(m_lua, &LuaEngine::message, this, [this](const QString &text) {
+        statusBar()->showMessage(text, 5000);
+    });
+    m_lua->loadPlugins(QCoreApplication::applicationDirPath() + "/plugins");
 }
 
 void MainWindow::openFolder(const QString &path) {
@@ -149,4 +179,39 @@ void MainWindow::closeProject() {
     m_tabs->removeAll();
     QSettings().remove("project/lastFolder");
     showWelcome();
+}
+
+void MainWindow::importTheme() {
+    const QString path = QFileDialog::getOpenFileName(this, "Import Theme", {}, "VS Code theme (*.json)");
+    if (path.isEmpty())
+        return;
+
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, "Import Theme", "Cannot open " + path);
+        return;
+    }
+
+    QString error;
+    const std::optional<QJsonObject> converted = ThemeImport::convert(file.readAll(), error);
+    if (!converted) {
+        QMessageBox::warning(this, "Import Theme", "Cannot import theme: " + error);
+        return;
+    }
+
+    const QString name = QFileInfo(path).completeBaseName();
+    QDir().mkpath(Theme::userThemesDir());
+    QSaveFile out(Theme::userThemesDir() + "/" + name + ".json");
+    if (!out.open(QIODevice::WriteOnly) || out.write(QJsonDocument(*converted).toJson()) < 0 || !out.commit()) {
+        QMessageBox::warning(this, "Import Theme", "Cannot save theme");
+        return;
+    }
+
+    applyTheme(name);
+    statusBar()->showMessage("Theme imported: " + name, 5000);
+}
+
+void MainWindow::applyTheme(const QString &name) {
+    QSettings().setValue("editor/theme", name);
+    m_tabs->setTheme(Theme::load(Theme::findFile(name)));
 }

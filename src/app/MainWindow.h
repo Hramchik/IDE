@@ -13,6 +13,7 @@ class QStackedWidget;
 
 class WelcomePage;
 class FindBar;
+class LuaEngine;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -37,4 +38,8 @@ private:
 
     FindBar *m_findBar = nullptr;
     QWidget *m_editorArea = nullptr;
+    LuaEngine *m_lua = nullptr;
+
+    void importTheme();
+    void applyTheme(const QString &name);
 };
