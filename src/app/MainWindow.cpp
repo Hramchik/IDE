@@ -130,7 +130,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(m_lua, &LuaEngine::message, this, [this](const QString &text) {
         statusBar()->showMessage(text, 5000);
     });
-    m_lua->loadPlugins(QCoreApplication::applicationDirPath() + "/plugins");
+    m_lua->loadAll();
 }
 
 void MainWindow::openFolder(const QString &path) {
@@ -160,6 +160,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     QSettings settings;
     settings.setValue("window/geometry", saveGeometry());
     settings.setValue("window/state", saveState());
+    m_lua->unloadAll();
     event->accept();
 }
 

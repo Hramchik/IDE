@@ -7,7 +7,7 @@
 
 
 int main(int argc, char *argv[]) {
-    QCoreApplication::setOrganizationName("Hramchik");
+    QCoreApplication::setOrganizationName("Assembly");
     QCoreApplication::setApplicationName("IDE");
     QCoreApplication::setApplicationVersion(IDE_VERSION);
     QSettings::setDefaultFormat(QSettings::IniFormat);
