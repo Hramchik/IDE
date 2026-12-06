@@ -39,9 +39,19 @@ void EditorTabs::openFile(const QString &rawPath) {
         return;
     }
 
+    constexpr qint64 kLargeFileBytes = 50LL * 1024 * 1024;
+    const qint64 size = QFileInfo(path).size();
+    if (size > kLargeFileBytes) {
+        const auto answer = QMessageBox::question(this, "Большой файл",
+            QString("Файл весит %1 МБ, открытие может занять время. Открыть?")
+                .arg(size / (1024 * 1024)));
+        if (answer != QMessageBox::Yes)
+            return;
+    }
     auto *editor = new EditorWidget;
     if (!editor->load(path)) {
-        QMessageBox::warning(this, "Ошибка", "Не удалось открыть " + path + "\nФайл недоступен или не в UTF-8.");        delete editor;
+        QMessageBox::warning(this, "Ошибка", "Не удалось открыть " + path + "\nФайл недоступен или не в UTF-8.");
+        delete editor;
         return;
     }
     m_openFiles.insert(path, editor);
@@ -73,6 +83,11 @@ void EditorTabs::setupHighlighter(EditorWidget *editor) {
     delete editor->document()->findChild<TreeSitterHighlighter *>();
     if (editor->filePath().isEmpty())
         return;
+
+    constexpr int kMaxHighlightChars = 2'000'000;
+    if (editor->document()->characterCount() > kMaxHighlightChars)
+        return;
+
     if (const Language *language = LanguageRegistry::instance().forFile(editor->filePath()))
         new TreeSitterHighlighter(editor->document(), *language, m_theme);
 }
