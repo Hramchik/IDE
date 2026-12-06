@@ -75,6 +75,7 @@ void ProjectView::createFile(const QString &dir) {
         return;
     }
     file.close();
+    emit pathCreated(path, false);
     emit fileActivated(path);
 }
 
@@ -82,12 +83,16 @@ void ProjectView::createFolder(const QString &dir) {
     const QString name = askName("New Folder");
     if (name.isEmpty())
         return;
-    if (!QDir(dir).mkdir(name))
+    if (!QDir(dir).mkdir(name)) {
         QMessageBox::warning(this, "New Folder", "Не удалось создать " + QDir(dir).filePath(name));
+        return;
+    }
+    emit pathCreated(QDir(dir).filePath(name), true);
 }
 
 void ProjectView::renamePath(const QString &path) {
     const QFileInfo info(path);
+    const bool isDir = info.isDir();
     const QString name = askName("Rename", info.fileName());
     if (name.isEmpty() || name == info.fileName())
         return;
@@ -114,7 +119,7 @@ void ProjectView::renamePath(const QString &path) {
         QMessageBox::warning(this, "Rename", "Не удалось переименовать " + info.fileName());
         return;
     }
-    emit pathRenamed(path, newPath);
+    emit pathRenamed(path, newPath, isDir);
 }
 
 void ProjectView::removePath(const QString &path) {
@@ -122,9 +127,10 @@ void ProjectView::removePath(const QString &path) {
         QString("Переместить %1 в корзину?").arg(QFileInfo(path).fileName()));
     if (answer != QMessageBox::Yes)
         return;
+    const bool isDir = QFileInfo(path).isDir();
     if (!QFile::moveToTrash(path)) {
         QMessageBox::warning(this, "Delete", "Не удалось удалить " + path);
         return;
     }
-    emit pathRemoved(path);
+    emit pathRemoved(path, isDir);
 }

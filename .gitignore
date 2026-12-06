@@ -1,6 +1,5 @@
 # Prerequisites
 *.d
-docs
 
 # Compiled Object files
 *.slo

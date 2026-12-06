@@ -23,6 +23,9 @@ public:
     QString filePath() const { return m_filePath; }
 
     bool isCrlf() const { return m_crlf; }
+    bool hasBom() const { return m_bom; }
+    int id() const { return m_id; }
+    QString plainText() const;
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -37,4 +40,6 @@ private:
     QString m_filePath;
     QString m_untitledName;
     bool m_crlf = false;
+    bool m_bom = false;
+    int m_id;
 };

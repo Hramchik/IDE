@@ -23,10 +23,13 @@ protected:
 private:
     EditorWidget *m_editor;
 };
+
+int nextEditorId = 1;
+const QByteArray kUtf8Bom("\xEF\xBB\xBF");
 }
 
 EditorWidget::EditorWidget(QWidget *parent)
-    : QPlainTextEdit(parent), m_lineNumberArea(new LineNumberArea(this)) {
+    : QPlainTextEdit(parent), m_lineNumberArea(new LineNumberArea(this)), m_id(nextEditorId++) {
     QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     font.setPointSize(11);
     setFont(font);
@@ -100,10 +103,12 @@ bool EditorWidget::load(const QString &path) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         return false;
+    const QByteArray bytes = file.readAll();
     QStringDecoder decoder(QStringDecoder::Utf8);
-    QString text = decoder(file.readAll());
+    QString text = decoder(bytes);
     if (decoder.hasError())
         return false;
+    m_bom = bytes.startsWith(kUtf8Bom);
     m_crlf = text.contains(QLatin1String("\r\n"));
     text.replace(QLatin1String("\r\n"), QLatin1String("\n"));
     setPlainText(text);
@@ -112,13 +117,21 @@ bool EditorWidget::load(const QString &path) {
     return true;
 }
 
+QString EditorWidget::plainText() const {
+    QString text = document()->toRawText();
+    text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+    return text;
+}
+
 bool EditorWidget::save() {
-    QString text = toPlainText();
+    QString text = plainText();
     if (m_crlf)
         text.replace(QLatin1Char('\n'), QLatin1String("\r\n"));
     QSaveFile file(m_filePath);
     if (!file.open(QIODevice::WriteOnly))
         return false;
+    if (m_bom)
+        file.write(kUtf8Bom);
     file.write(text.toUtf8());
     if (!file.commit())
         return false;

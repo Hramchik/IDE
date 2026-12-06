@@ -30,6 +30,8 @@
 #include <QStackedWidget>
 #include <QVBoxLayout>
 #include <QCoreApplication>
+#include <QEvent>
+#include <QTimer>
 
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
@@ -117,6 +119,25 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::updateCursorPos);
     connect(m_tabs, &EditorTabs::cursorPositionChanged, this, &MainWindow::updateCursorPos);
 
+    m_lua = new LuaEngine(this);
+    connect(m_lua, &LuaEngine::message, this, [this](const QString &text, int timeout) {
+        statusBar()->showMessage(text, timeout);
+    });
+    m_lua->setEditorTabs(m_tabs);
+    connect(m_tabs, &EditorTabs::bufferOpened, this, [this] {
+        m_stack->setCurrentWidget(m_editorArea);
+    });
+    connect(m_project, &ProjectView::pathCreated, m_lua, &LuaEngine::pathCreated);
+    connect(m_project, &ProjectView::pathRenamed, m_lua, &LuaEngine::pathRenamed);
+    connect(m_project, &ProjectView::pathRemoved, m_lua, &LuaEngine::pathRemoved);
+
+    QMenu *pluginsMenu = menuBar()->addMenu("&Plugins");
+    connect(pluginsMenu, &QMenu::aboutToShow, this, [this, pluginsMenu] {
+        fillPluginsMenu(pluginsMenu);
+    });
+
+    m_lua->loadAll();
+
     QSettings settings;
     restoreGeometry(settings.value("window/geometry").toByteArray());
     restoreState(settings.value("window/state").toByteArray());
@@ -126,17 +147,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     else
         showWelcome();
 
-    m_lua = new LuaEngine(this);
-    connect(m_lua, &LuaEngine::message, this, [this](const QString &text, int timeout) {
-        statusBar()->showMessage(text, timeout);
-    });
-
-    QMenu *pluginsMenu = menuBar()->addMenu("&Plugins");
-    connect(pluginsMenu, &QMenu::aboutToShow, this, [this, pluginsMenu] {
-        fillPluginsMenu(pluginsMenu);
-    });
-
-    m_lua->loadAll();
+    QTimer::singleShot(0, m_lua, &LuaEngine::ideReady);
 }
 
 void MainWindow::openFolder(const QString &path) {
@@ -144,7 +155,7 @@ void MainWindow::openFolder(const QString &path) {
         return;
     m_tabs->removeAll();
     m_project->openFolder(path);
-    setWindowTitle(path + " — IDE");
+    setWindowTitle("IDE — " + path);
     QSettings settings;
     settings.setValue("project/lastFolder", path);
     QStringList recent = settings.value("project/recent").toStringList();
@@ -156,6 +167,7 @@ void MainWindow::openFolder(const QString &path) {
 
     m_stack->setCurrentWidget(m_editorArea);
     m_project->show();
+    m_lua->setProject(path);
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
@@ -166,8 +178,15 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     QSettings settings;
     settings.setValue("window/geometry", saveGeometry());
     settings.setValue("window/state", saveState());
+    m_lua->ideShutdown();
     m_lua->unloadAll();
     event->accept();
+}
+
+void MainWindow::changeEvent(QEvent *event) {
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::ActivationChange && m_lua)
+        m_lua->windowFocusChanged(isActiveWindow());
 }
 
 void MainWindow::updateCursorPos() {
@@ -203,6 +222,7 @@ void MainWindow::closeProject() {
     m_tabs->removeAll();
     QSettings().remove("project/lastFolder");
     showWelcome();
+    m_lua->setProject({});
 }
 
 void MainWindow::fillPluginsMenu(QMenu *menu) {
@@ -259,6 +279,9 @@ void MainWindow::importTheme() {
 }
 
 void MainWindow::applyTheme(const QString &name) {
+    const QString previous = QSettings().value("editor/theme", "dark").toString();
     QSettings().setValue("editor/theme", name);
     m_tabs->setTheme(Theme::load(Theme::findFile(name)));
+    if (name != previous)
+        m_lua->themeChanged(name);
 }

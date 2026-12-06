@@ -20,10 +20,32 @@ EditorTabs::EditorTabs(QWidget *parent) : QTabWidget(parent) {
     setDocumentMode(true);
 
     connect(this, &QTabWidget::tabCloseRequested, this, &EditorTabs::closeTab);
+    connect(this, &QTabWidget::currentChanged, this, [this] {
+        if (!m_quiet)
+            notifyActivated();
+    });
 }
 
 EditorWidget *EditorTabs::currentEditor() const {
     return qobject_cast<EditorWidget *>(currentWidget());
+}
+
+QList<EditorWidget *> EditorTabs::editors() const {
+    QList<EditorWidget *> result;
+    for (int i = 0; i < count(); ++i) {
+        if (auto *editor = qobject_cast<EditorWidget *>(widget(i)))
+            result << editor;
+    }
+    return result;
+}
+
+EditorWidget *EditorTabs::editorById(int id) const {
+    for (int i = 0; i < count(); ++i) {
+        auto *editor = qobject_cast<EditorWidget *>(widget(i));
+        if (editor && editor->id() == id)
+            return editor;
+    }
+    return nullptr;
 }
 
 void EditorTabs::newFile() {
@@ -32,30 +54,46 @@ void EditorTabs::newFile() {
     addEditor(editor);
 }
 
-void EditorTabs::openFile(const QString &rawPath) {
+void EditorTabs::openFile(const QString &path) {
+    QString error;
+    open(path, true, error);
+}
+
+EditorWidget *EditorTabs::openEditor(const QString &path, QString &error) {
+    return open(path, false, error);
+}
+
+EditorWidget *EditorTabs::open(const QString &rawPath, bool interactive, QString &error) {
     const QString path = normalized(rawPath);
     if (QWidget *existing = m_openFiles.value(path)) {
         setCurrentWidget(existing);
-        return;
+        return qobject_cast<EditorWidget *>(existing);
     }
 
     constexpr qint64 kLargeFileBytes = 50LL * 1024 * 1024;
     const qint64 size = QFileInfo(path).size();
     if (size > kLargeFileBytes) {
+        if (!interactive) {
+            error = QString("файл больше %1 МБ").arg(kLargeFileBytes / (1024 * 1024));
+            return nullptr;
+        }
         const auto answer = QMessageBox::question(this, "Большой файл",
             QString("Файл весит %1 МБ, открытие может занять время. Открыть?")
                 .arg(size / (1024 * 1024)));
         if (answer != QMessageBox::Yes)
-            return;
+            return nullptr;
     }
     auto *editor = new EditorWidget;
     if (!editor->load(path)) {
-        QMessageBox::warning(this, "Ошибка", "Не удалось открыть " + path + "\nФайл недоступен или не в UTF-8.");
+        error = "не удалось открыть " + path + ": файл недоступен или не в UTF-8";
+        if (interactive)
+            QMessageBox::warning(this, "Ошибка", "Не удалось открыть " + path + "\nФайл недоступен или не в UTF-8.");
         delete editor;
-        return;
+        return nullptr;
     }
     m_openFiles.insert(path, editor);
     addEditor(editor);
+    return editor;
 }
 
 void EditorTabs::saveCurrent() {
@@ -68,15 +106,48 @@ void EditorTabs::saveCurrentAs() {
         saveEditorAs(editor);
 }
 
+bool EditorTabs::saveBuffer(EditorWidget *editor, QString &error) {
+    if (editor->filePath().isEmpty()) {
+        error = "у вкладки нет пути";
+        return false;
+    }
+    if (writeEditor(editor))
+        return true;
+    error = "не удалось сохранить " + editor->filePath();
+    return false;
+}
+
 void EditorTabs::addEditor(EditorWidget *editor) {
     setupHighlighter(editor);
-    setCurrentIndex(addTab(editor, editor->displayName()));
+    const bool quiet = m_quiet;
+    m_quiet = true;
+    addTab(editor, editor->displayName());
+    m_quiet = quiet;
     updateTabTitle(editor);
 
     connect(editor, &QPlainTextEdit::cursorPositionChanged, this, &EditorTabs::cursorPositionChanged);
-    connect(editor->document(), &QTextDocument::modificationChanged, editor, [this, editor] {
+    connect(editor->document(), &QTextDocument::modificationChanged, editor, [this, editor](bool changed) {
         updateTabTitle(editor);
+        emit bufferDirtyChanged(editor, changed);
     });
+
+    QPointer<EditorWidget> guard(editor);
+    emit bufferOpened(editor);
+    if (!guard)
+        return;
+    setCurrentWidget(editor);
+    if (!m_quiet)
+        notifyActivated();
+}
+
+void EditorTabs::notifyActivated() {
+    EditorWidget *current = currentEditor();
+    if (current == m_active)
+        return;
+    EditorWidget *previous = m_active;
+    m_active = current;
+    if (current)
+        emit bufferActivated(current, previous);
 }
 
 void EditorTabs::setupHighlighter(EditorWidget *editor) {
@@ -101,10 +172,19 @@ void EditorTabs::updateTabTitle(EditorWidget *editor) {
     setTabToolTip(i, editor->filePath());
 }
 
+bool EditorTabs::writeEditor(EditorWidget *editor) {
+    QPointer<EditorWidget> guard(editor);
+    emit bufferBeforeSave(editor);
+    if (!guard || !editor->save())
+        return false;
+    emit bufferSaved(editor);
+    return true;
+}
+
 bool EditorTabs::saveEditor(EditorWidget *editor) {
     if (editor->filePath().isEmpty())
         return saveEditorAs(editor);
-    if (editor->save())
+    if (writeEditor(editor))
         return true;
     QMessageBox::warning(this, "Ошибка", "Не удалось сохранить " + editor->filePath());
     return false;
@@ -123,6 +203,11 @@ bool EditorTabs::saveEditorAs(EditorWidget *editor) {
         return false;
     }
 
+    QPointer<EditorWidget> guard(editor);
+    emit bufferBeforeSave(editor);
+    if (!guard)
+        return false;
+
     const QString oldPath = editor->filePath();
     if (!editor->saveAs(path)) {
         QMessageBox::warning(this, "Ошибка", "Не удалось сохранить " + path);
@@ -132,6 +217,10 @@ bool EditorTabs::saveEditorAs(EditorWidget *editor) {
     m_openFiles.insert(path, editor);
     setupHighlighter(editor);
     updateTabTitle(editor);
+    if (oldPath != path)
+        emit bufferPathChanged(editor, oldPath, path);
+    if (guard)
+        emit bufferSaved(editor);
     return true;
 }
 
@@ -141,10 +230,23 @@ void EditorTabs::closeTab(int index) {
     if (editor && !confirmClose(editor))
         return;
 
-    if (editor)
-        m_openFiles.remove(editor->filePath());
-    removeTab(index);
+    if (editor) {
+        detachEditor(editor);
+        return;
+    }
+    removeTab(indexOf(w));
     w->deleteLater();
+}
+
+void EditorTabs::detachEditor(EditorWidget *editor) {
+    const int id = editor->id();
+    const QString path = editor->filePath();
+    m_openFiles.remove(path);
+    if (m_active == editor)
+        m_active = nullptr;
+    removeTab(indexOf(editor));
+    editor->deleteLater();
+    emit bufferClosed(id, path);
 }
 
 bool EditorTabs::confirmClose(EditorWidget *editor) {
@@ -173,12 +275,22 @@ bool EditorTabs::closeAll() {
 
 void EditorTabs::removeAll()
 {
-    while (count() > 0) {
-        QWidget *w = widget(0);
-        removeTab(0);
+    QList<QWidget *> widgets;
+    for (int i = 0; i < count(); ++i)
+        widgets << widget(i);
+
+    m_quiet = true;
+    m_active = nullptr;
+    for (QWidget *w : widgets) {
+        if (auto *editor = qobject_cast<EditorWidget *>(w)) {
+            detachEditor(editor);
+            continue;
+        }
+        removeTab(indexOf(w));
         w->deleteLater();
     }
-    m_openFiles.clear();
+    m_quiet = false;
+    notifyActivated();
 }
 
 void EditorTabs::setTheme(const Theme &theme) {
@@ -206,24 +318,28 @@ QList<EditorWidget *> EditorTabs::editorsUnder(const QString &path) const {
 
 void EditorTabs::onPathRenamed(const QString &oldPath, const QString &newPath) {
     for (EditorWidget *editor : editorsUnder(oldPath)) {
-        const QString filePath = normalized(newPath) + editor->filePath().mid(normalized(oldPath).size());        m_openFiles.remove(editor->filePath());
+        const QString oldFile = editor->filePath();
+        const QString filePath = normalized(newPath) + oldFile.mid(normalized(oldPath).size());
+        m_openFiles.remove(oldFile);
         editor->setFilePath(filePath);
         m_openFiles.insert(filePath, editor);
         setupHighlighter(editor);
         updateTabTitle(editor);
+        emit bufferPathChanged(editor, oldFile, filePath);
     }
 }
 
 void EditorTabs::onPathRemoved(const QString &path) {
     for (EditorWidget *editor : editorsUnder(path)) {
-        m_openFiles.remove(editor->filePath());
         if (editor->document()->isModified()) {
+            const QString oldFile = editor->filePath();
+            m_openFiles.remove(oldFile);
             editor->setUntitledName(editor->displayName());
             editor->setFilePath({});
             updateTabTitle(editor);
+            emit bufferPathChanged(editor, oldFile, {});
         } else {
-            removeTab(indexOf(editor));
-            editor->deleteLater();
+            detachEditor(editor);
         }
     }
 }

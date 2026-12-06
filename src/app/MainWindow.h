@@ -8,6 +8,7 @@
 class ProjectView;
 class EditorTabs;
 class QCloseEvent;
+class QEvent;
 class QLabel;
 class QMenu;
 class QStackedWidget;
@@ -22,6 +23,7 @@ public:
     explicit MainWindow(QWidget *parent = nullptr);
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void changeEvent(QEvent *event) override;
 private:
     void openFolder(const QString &path);
 

@@ -12,8 +12,9 @@ public:
 
     signals:
         void fileActivated(const QString &path);
-    void pathRenamed(const QString &oldPath, const QString &newPath);
-    void pathRemoved(const QString &path);
+    void pathCreated(const QString &path, bool isDir);
+    void pathRenamed(const QString &oldPath, const QString &newPath, bool isDir);
+    void pathRemoved(const QString &path, bool isDir);
 
 private:
     void showContextMenu(const QPoint &pos);

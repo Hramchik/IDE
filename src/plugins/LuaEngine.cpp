@@ -4,6 +4,9 @@
 
 #include "LuaEngine.h"
 
+#include "../editor/EditorTabs.h"
+#include "../editor/EditorWidget.h"
+
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
@@ -12,10 +15,14 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QTimer>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <climits>
 #include <cstring>
 #include <iterator>
 #include <lua.hpp>
@@ -28,8 +35,35 @@ constexpr qint64 kResetAfterMs = 10 * 60 * 1000;
 constexpr qint64 kLogMaxSize = 1024 * 1024;
 constexpr int kMaxExecuteDepth = 16;
 constexpr int kMaxCopyDepth = 32;
+constexpr int kMaxDispatchDepth = 8;
 constexpr int kRegistrationCommand = 1;
+constexpr int kRegistrationEvent = 2;
 constexpr const char *kRegistrationMeta = "ide.registration";
+constexpr const char *kBufferMeta = "ide.buffer";
+constexpr const char *kBufferCache = "ide.buffers";
+
+constexpr const char *kEventNames[] = {
+    "ready", "shutdown", "window.focus_gained", "window.focus_lost", "settings.changed",
+    "theme.changed", "plugin.activated", "plugin.deactivated", "project.opened", "project.closed",
+    "buffer.opened", "buffer.closed", "buffer.activated", "buffer.dirty_changed",
+    "buffer.before_save", "buffer.saved", "buffer.path_changed",
+    "path.created", "path.renamed", "path.removed",
+};
+
+#ifdef Q_OS_WIN
+constexpr Qt::CaseSensitivity kPathCase = Qt::CaseInsensitive;
+#else
+constexpr Qt::CaseSensitivity kPathCase = Qt::CaseSensitive;
+#endif
+
+struct BufferRef {
+    int id;
+};
+
+struct EventArgs {
+    int ref;
+    const QList<PluginEventField> *fields;
+};
 
 struct Registration {
     int kind;
@@ -99,6 +133,10 @@ void timeLimitHook(lua_State *L, lua_Debug *) {
 
 int traceback(lua_State *L) {
     const char *msg = lua_tostring(L, 1);
+    if (msg && std::strstr(msg, "\nstack traceback:")) {
+        lua_settop(L, 1);
+        return 1;
+    }
     luaL_traceback(L, L, msg ? msg : "ошибка без текста", 1);
     return 1;
 }
@@ -180,6 +218,150 @@ void copyValue(lua_State *from, int idx, lua_State *to) {
     }
 }
 
+int eventIndex(const char *name) {
+    for (int i = 0; i < int(std::size(kEventNames)); ++i) {
+        if (std::strcmp(kEventNames[i], name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+void pushBuffer(lua_State *L, int id) {
+    lua_getfield(L, LUA_REGISTRYINDEX, kBufferCache);
+    lua_rawgeti(L, -1, id);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        auto *ref = static_cast<BufferRef *>(lua_newuserdatauv(L, sizeof(BufferRef), 0));
+        ref->id = id;
+        luaL_setmetatable(L, kBufferMeta);
+        lua_pushvalue(L, -1);
+        lua_rawseti(L, -3, id);
+    }
+    lua_remove(L, -2);
+}
+
+int pushBytesThunk(lua_State *L) {
+    const auto *bytes = static_cast<const QByteArray *>(lua_touserdata(L, 1));
+    lua_pushlstring(L, bytes->constData(), std::size_t(bytes->size()));
+    return 1;
+}
+
+int pushBytes(lua_State *L, const QByteArray &bytes) {
+    lua_pushcfunction(L, &pushBytesThunk);
+    lua_pushlightuserdata(L, const_cast<QByteArray *>(&bytes));
+    return lua_pcall(L, 1, 1, 0);
+}
+
+int bufferToString(lua_State *L) {
+    const auto *ref = static_cast<const BufferRef *>(luaL_checkudata(L, 1, kBufferMeta));
+    lua_pushfstring(L, "buffer %d", ref->id);
+    return 1;
+}
+
+int bufferNewIndex(lua_State *L) {
+    return luaL_error(L, "поля вкладки только для чтения");
+}
+
+int eventTrampoline(lua_State *L) {
+    const auto *args = static_cast<const EventArgs *>(lua_touserdata(L, 1));
+    lua_settop(L, 0);
+    luaL_checkstack(L, 8, "events");
+    lua_rawgeti(L, LUA_REGISTRYINDEX, args->ref);
+    lua_createtable(L, 0, int(args->fields->size()));
+    for (const PluginEventField &f : *args->fields) {
+        switch (f.type) {
+        case PluginEventField::String:
+            lua_pushlstring(L, f.text.constData(), std::size_t(f.text.size()));
+            break;
+        case PluginEventField::Bool:
+            lua_pushboolean(L, f.number != 0);
+            break;
+        case PluginEventField::Int:
+            lua_pushinteger(L, lua_Integer(f.number));
+            break;
+        case PluginEventField::Buffer:
+            pushBuffer(L, int(f.number));
+            break;
+        }
+        lua_setfield(L, -2, f.key);
+    }
+    lua_call(L, 1, 0);
+    return 0;
+}
+
+PluginEventField textField(const char *key, const QString &value) {
+    PluginEventField f;
+    f.key = key;
+    f.type = PluginEventField::String;
+    f.text = value.toUtf8();
+    return f;
+}
+
+PluginEventField numberField(const char *key, PluginEventField::Type type, qint64 value) {
+    PluginEventField f;
+    f.key = key;
+    f.type = type;
+    f.number = value;
+    return f;
+}
+
+void addPath(QList<PluginEventField> &fields, const char *key, const QString &path) {
+    if (!path.isEmpty())
+        fields << textField(key, QDir::fromNativeSeparators(path));
+}
+
+bool insideRoot(const QString &path, const QString &root) {
+    if (path.compare(root, kPathCase) == 0)
+        return true;
+    return path.startsWith(root.endsWith('/') ? root : root + '/', kPathCase);
+}
+
+int utf16Offset(const QString &s, lua_Integer col) {
+    if (col < 1)
+        return -1;
+    qsizetype i = 0;
+    for (lua_Integer c = 1; c < col; ++c) {
+        if (i >= s.size())
+            return -1;
+        i += (s.at(i).isHighSurrogate() && i + 1 < s.size() && s.at(i + 1).isLowSurrogate()) ? 2 : 1;
+    }
+    return int(i);
+}
+
+lua_Integer codePointColumn(const QString &s, int offset) {
+    lua_Integer col = 1;
+    qsizetype i = 0;
+    while (i < offset && i < s.size()) {
+        i += (s.at(i).isHighSurrogate() && i + 1 < s.size() && s.at(i + 1).isLowSurrogate()) ? 2 : 1;
+        ++col;
+    }
+    return col;
+}
+
+bool resolvePosition(QTextDocument *doc, lua_Integer line, lua_Integer col, int &pos) {
+    if (line < 1 || line > doc->blockCount())
+        return false;
+    const QTextBlock block = doc->findBlockByNumber(int(line - 1));
+    const int offset = utf16Offset(block.text(), col);
+    if (offset < 0)
+        return false;
+    pos = block.position() + offset;
+    return true;
+}
+
+void positionOf(QTextDocument *doc, int pos, lua_Integer &line, lua_Integer &col) {
+    const QTextBlock block = doc->findBlock(pos);
+    line = block.blockNumber() + 1;
+    col = codePointColumn(block.text(), pos - block.position());
+}
+
+QString normalizeText(const char *s, std::size_t len) {
+    QString text = QString::fromUtf8(s, qsizetype(len));
+    text.replace(QLatin1String("\r\n"), QLatin1String("\n"));
+    text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    return text;
+}
+
 int executeTrampoline(lua_State *L) {
     const auto *args = static_cast<const ExecuteArgs *>(lua_touserdata(L, 1));
     lua_settop(L, 0);
@@ -240,15 +422,19 @@ void LuaEngine::loadAll() {
 }
 
 void LuaEngine::unloadAll() {
+    unloadPlugins("shutdown");
+}
+
+void LuaEngine::unloadPlugins(const char *reason) {
     m_shuttingDown = true;
     ++m_generation;
     for (auto &p : m_plugins)
-        unload(*p);
+        unload(*p, reason);
     m_plugins.clear();
 }
 
 void LuaEngine::reloadAll() {
-    unloadAll();
+    unloadPlugins("reload");
     m_restart.clear();
     loadAll();
 }
@@ -289,7 +475,7 @@ bool LuaEngine::readManifest(const QString &dir, PluginManifest &m, QString &err
     readString("author", m.author, true);
     readString("min_ide", m.minIde, true);
     readString("description", m.description, false);
-    readString("main", m.main, false);
+    readString("main", m.mainFile, false);
 
     if (ok) {
         lua_getfield(L, -1, "dependencies");
@@ -312,7 +498,7 @@ bool LuaEngine::readManifest(const QString &dir, PluginManifest &m, QString &err
         error = QString("имя папки должно совпадать с id (%1)").arg(m.id);
         return false;
     }
-    if (m.main.contains("..") || QDir::isAbsolutePath(m.main)) {
+    if (m.mainFile.contains("..") || QDir::isAbsolutePath(m.mainFile)) {
         error = "main должен быть файлом внутри папки плагина";
         return false;
     }
@@ -400,12 +586,12 @@ bool LuaEngine::load(const QString &dir) {
         return false;
     };
 
-    if (!loadFile(L, dir + "/" + p->manifest.main, id + "/" + p->manifest.main, error))
+    if (!loadFile(L, dir + "/" + p->manifest.mainFile, id + "/" + p->manifest.mainFile, error))
         return fail(error);
     if (!call(*p, 0, 1, error))
         return fail(error);
     if (!lua_istable(L, -1))
-        return fail(p->manifest.main + " должен вернуть таблицу");
+        return fail(p->manifest.mainFile + " должен вернуть таблицу");
 
     lua_getfield(L, -1, "activate");
     if (!lua_isfunction(L, -1))
@@ -420,11 +606,14 @@ bool LuaEngine::load(const QString &dir) {
     p->moduleRef = luaL_ref(L, LUA_REGISTRYINDEX);
     m_loading = nullptr;
     log(id, "INFO", "загружен, версия " + p->manifest.version);
+    const Plugin *loaded = p.get();
+    const QString version = p->manifest.version;
     m_plugins.push_back(std::move(p));
+    dispatch("plugin.activated", {textField("id", id), textField("version", version)}, loaded);
     return true;
 }
 
-void LuaEngine::unload(Plugin &p) {
+void LuaEngine::unload(Plugin &p, const char *reason) {
     lua_State *L = p.L;
     lua_rawgeti(L, LUA_REGISTRYINDEX, p.moduleRef);
     lua_getfield(L, -1, "deactivate");
@@ -439,17 +628,39 @@ void LuaEngine::unload(Plugin &p) {
     lua_close(L);
     p.L = nullptr;
     p.commands.clear();
+    p.subscriptions.clear();
     log(p.manifest.id, "INFO", "выгружен");
+    dispatch("plugin.deactivated", {textField("id", p.manifest.id), textField("version", p.manifest.version),
+                                    textField("reason", QString::fromLatin1(reason))});
 }
 
-bool LuaEngine::unloadInstance(const Plugin *target) {
+bool LuaEngine::unloadInstance(const Plugin *target, const char *reason) {
     auto it = std::find_if(m_plugins.begin(), m_plugins.end(),
                            [&](const auto &p) { return p.get() == target; });
     if (it == m_plugins.end())
         return false;
-    unload(**it);
+    std::unique_ptr<Plugin> owned = std::move(*it);
     m_plugins.erase(it);
+    unload(*owned, reason);
     return true;
+}
+
+void LuaEngine::deferUnload(const Plugin *target, const QString &id, const QString &name, const QString &dir,
+                            int generation) {
+    QTimer::singleShot(0, this, [=, this] {
+        if (generation != m_generation)
+            return;
+        const bool loaded = std::any_of(m_plugins.begin(), m_plugins.end(),
+                                        [&](const auto &p) { return p.get() == target; });
+        if (!loaded)
+            return;
+        if (target->inCall) {
+            deferUnload(target, id, name, dir, generation);
+            return;
+        }
+        unloadInstance(target, "error");
+        scheduleRestart(id, name, dir);
+    });
 }
 
 bool LuaEngine::call(Plugin &p, int nargs, int nresults, QString &error) {
@@ -497,13 +708,7 @@ void LuaEngine::pluginError(Plugin &p, const QString &text) {
     p.failed = true;
     log(p.manifest.id, "ERROR", QString("больше %1 ошибок за минуту").arg(kMaxErrorsPerMinute));
     const QString id = p.manifest.id, name = p.manifest.name, dir = p.path;
-    const Plugin *target = &p;
-    const int generation = m_generation;
-    QTimer::singleShot(0, this, [this, target, generation, id, name, dir] {
-        if (generation != m_generation || !unloadInstance(target))
-            return;
-        scheduleRestart(id, name, dir);
-    });
+    deferUnload(&p, id, name, dir, m_generation);
 }
 
 void LuaEngine::scheduleRestart(const QString &id, const QString &name, const QString &dir) {
@@ -641,6 +846,162 @@ void LuaEngine::executeFromMenu(const QString &id) {
         emit message(QString("Команда %1 сейчас недоступна").arg(id));
 }
 
+bool LuaEngine::hasSubscribers(const char *event) const {
+    const int index = eventIndex(event);
+    for (const auto &p : m_plugins) {
+        if (!p->L || p->failed)
+            continue;
+        for (const PluginSubscription &s : p->subscriptions) {
+            if (s.event == index)
+                return true;
+        }
+    }
+    return false;
+}
+
+void LuaEngine::dispatch(const char *event, const QList<PluginEventField> &fields, const Plugin *skip) {
+    const int index = eventIndex(event);
+    if (index < 0 || !hasSubscribers(event))
+        return;
+    if (m_dispatchDepth >= kMaxDispatchDepth) {
+        log("ide", "WARN", QString("событие %1 пропущено: вложенность больше %2")
+                               .arg(QString::fromLatin1(event)).arg(kMaxDispatchDepth));
+        return;
+    }
+    ++m_dispatchDepth;
+    std::vector<Plugin *> plugins;
+    for (auto &p : m_plugins)
+        plugins.push_back(p.get());
+    for (Plugin *p : plugins) {
+        if (p == skip)
+            continue;
+        const QList<PluginSubscription> subscriptions = p->subscriptions;
+        for (const PluginSubscription &s : subscriptions) {
+            if (s.event != index || !p->L || p->failed)
+                continue;
+            const bool active = std::any_of(p->subscriptions.cbegin(), p->subscriptions.cend(),
+                                            [&](const PluginSubscription &c) { return c.handle == s.handle; });
+            if (!active)
+                continue;
+            lua_State *L = p->L;
+            QString error;
+            if (!lua_checkstack(L, 4)) {
+                pluginError(*p, QString("событие %1: переполнен стек Lua").arg(QString::fromLatin1(event)));
+                continue;
+            }
+            EventArgs args{s.ref, &fields};
+            lua_pushcfunction(L, &eventTrampoline);
+            lua_pushlightuserdata(L, &args);
+            if (!call(*p, 1, 0, error))
+                pluginError(*p, QString("событие %1: %2").arg(QString::fromLatin1(event), error));
+        }
+    }
+    --m_dispatchDepth;
+}
+
+EditorWidget *LuaEngine::editorById(int id) const {
+    return m_tabs ? m_tabs->editorById(id) : nullptr;
+}
+
+void LuaEngine::setEditorTabs(EditorTabs *tabs) {
+    m_tabs = tabs;
+    connect(tabs, &EditorTabs::bufferOpened, this, [this](EditorWidget *editor) {
+        if (hasSubscribers("buffer.opened"))
+            dispatch("buffer.opened", {numberField("buffer", PluginEventField::Buffer, editor->id())});
+    });
+    connect(tabs, &EditorTabs::bufferClosed, this, [this](int id, const QString &path) {
+        if (!hasSubscribers("buffer.closed"))
+            return;
+        QList<PluginEventField> fields{numberField("id", PluginEventField::Int, id)};
+        addPath(fields, "path", path);
+        dispatch("buffer.closed", fields);
+    });
+    connect(tabs, &EditorTabs::bufferActivated, this, [this](EditorWidget *editor, EditorWidget *previous) {
+        if (!hasSubscribers("buffer.activated"))
+            return;
+        QList<PluginEventField> fields{numberField("buffer", PluginEventField::Buffer, editor->id())};
+        if (previous && editorById(previous->id()))
+            fields << numberField("previous", PluginEventField::Buffer, previous->id());
+        dispatch("buffer.activated", fields);
+    });
+    connect(tabs, &EditorTabs::bufferDirtyChanged, this, [this](EditorWidget *editor, bool dirty) {
+        if (!hasSubscribers("buffer.dirty_changed"))
+            return;
+        const int id = editor->id();
+        QTimer::singleShot(0, this, [this, id, dirty] {
+            if (!editorById(id))
+                return;
+            dispatch("buffer.dirty_changed", {numberField("buffer", PluginEventField::Buffer, id),
+                                              numberField("dirty", PluginEventField::Bool, dirty)});
+        });
+    });
+    connect(tabs, &EditorTabs::bufferBeforeSave, this, [this](EditorWidget *editor) {
+        if (hasSubscribers("buffer.before_save"))
+            dispatch("buffer.before_save", {numberField("buffer", PluginEventField::Buffer, editor->id())});
+    });
+    connect(tabs, &EditorTabs::bufferSaved, this, [this](EditorWidget *editor) {
+        if (hasSubscribers("buffer.saved"))
+            dispatch("buffer.saved", {numberField("buffer", PluginEventField::Buffer, editor->id())});
+    });
+    connect(tabs, &EditorTabs::bufferPathChanged, this,
+            [this](EditorWidget *editor, const QString &oldPath, const QString &newPath) {
+        if (!hasSubscribers("buffer.path_changed"))
+            return;
+        QList<PluginEventField> fields{numberField("buffer", PluginEventField::Buffer, editor->id())};
+        addPath(fields, "old_path", oldPath);
+        addPath(fields, "new_path", newPath);
+        dispatch("buffer.path_changed", fields);
+    });
+}
+
+void LuaEngine::ideReady() {
+    dispatch("ready", {});
+}
+
+void LuaEngine::ideShutdown() {
+    dispatch("shutdown", {});
+}
+
+void LuaEngine::windowFocusChanged(bool active) {
+    dispatch(active ? "window.focus_gained" : "window.focus_lost", {});
+}
+
+void LuaEngine::themeChanged(const QString &name) {
+    dispatch("theme.changed", {textField("name", name)});
+}
+
+void LuaEngine::setProject(const QString &root) {
+    const QString clean = root.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(root).absoluteFilePath());
+    const QString old = m_projectRoot;
+    m_projectRoot = clean;
+    if (!old.isEmpty())
+        dispatch("project.closed", {textField("root", old)});
+    if (!clean.isEmpty())
+        dispatch("project.opened", {textField("root", clean)});
+}
+
+void LuaEngine::pathCreated(const QString &path, bool isDir) {
+    QList<PluginEventField> fields;
+    addPath(fields, "path", path);
+    fields << numberField("is_dir", PluginEventField::Bool, isDir);
+    dispatch("path.created", fields);
+}
+
+void LuaEngine::pathRenamed(const QString &oldPath, const QString &newPath, bool isDir) {
+    QList<PluginEventField> fields;
+    addPath(fields, "old_path", oldPath);
+    addPath(fields, "new_path", newPath);
+    fields << numberField("is_dir", PluginEventField::Bool, isDir);
+    dispatch("path.renamed", fields);
+}
+
+void LuaEngine::pathRemoved(const QString &path, bool isDir) {
+    QList<PluginEventField> fields;
+    addPath(fields, "path", path);
+    fields << numberField("is_dir", PluginEventField::Bool, isDir);
+    dispatch("path.removed", fields);
+}
+
 void LuaEngine::registerApi(lua_State *L) {
     lua_newtable(L);
 
@@ -655,6 +1016,21 @@ void LuaEngine::registerApi(lua_State *L) {
     lua_pushcfunction(L, &LuaEngine::luaCommandsExecute);
     lua_setfield(L, -2, "execute");
     lua_setfield(L, -2, "commands");
+
+    lua_newtable(L);
+    lua_pushcfunction(L, &LuaEngine::luaEventsOn);
+    lua_setfield(L, -2, "on");
+    lua_setfield(L, -2, "events");
+
+    const luaL_Reg editorFunctions[] = {
+        {"active", &LuaEngine::luaEditorActive},
+        {"list", &LuaEngine::luaEditorList},
+        {"get", &LuaEngine::luaEditorGet},
+        {"open", &LuaEngine::luaEditorOpen},
+        {nullptr, nullptr},
+    };
+    luaL_newlib(L, editorFunctions);
+    lua_setfield(L, -2, "editor");
 
     lua_newtable(L);
     for (const char *level : {"info", "warn", "error", "debug"}) {
@@ -675,6 +1051,44 @@ void LuaEngine::registerApi(lua_State *L) {
     lua_pushboolean(L, 0);
     lua_setfield(L, -2, "__metatable");
     lua_pop(L, 1);
+
+    const luaL_Reg bufferMethods[] = {
+        {"text", &LuaEngine::luaBufferText},
+        {"line", &LuaEngine::luaBufferLine},
+        {"line_count", &LuaEngine::luaBufferLineCount},
+        {"set_text", &LuaEngine::luaBufferSetText},
+        {"insert", &LuaEngine::luaBufferInsert},
+        {"replace", &LuaEngine::luaBufferReplace},
+        {"delete", &LuaEngine::luaBufferDelete},
+        {"edit", &LuaEngine::luaBufferEdit},
+        {"cursor", &LuaEngine::luaBufferCursor},
+        {"set_cursor", &LuaEngine::luaBufferSetCursor},
+        {"selection", &LuaEngine::luaBufferSelection},
+        {"selected_text", &LuaEngine::luaBufferSelectedText},
+        {"select", &LuaEngine::luaBufferSelect},
+        {"save", &LuaEngine::luaBufferSave},
+        {"activate", &LuaEngine::luaBufferActivate},
+        {"is_valid", &LuaEngine::luaBufferIsValid},
+        {nullptr, nullptr},
+    };
+    luaL_newmetatable(L, kBufferMeta);
+    luaL_newlib(L, bufferMethods);
+    lua_pushcclosure(L, &LuaEngine::luaBufferIndex, 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, &bufferNewIndex);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushcfunction(L, &bufferToString);
+    lua_setfield(L, -2, "__tostring");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "__metatable");
+    lua_pop(L, 1);
+
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushstring(L, "v");
+    lua_setfield(L, -2, "__mode");
+    lua_setmetatable(L, -2);
+    lua_setfield(L, LUA_REGISTRYINDEX, kBufferCache);
 }
 
 int LuaEngine::luaRequire(lua_State *L) {
@@ -871,6 +1285,14 @@ int LuaEngine::luaRegistrationDispose(lua_State *L) {
             p->commands.removeAt(i);
             break;
         }
+    } else if (reg->kind == kRegistrationEvent) {
+        for (qsizetype i = 0; i < p->subscriptions.size(); ++i) {
+            if (p->subscriptions[i].handle != reg->handle)
+                continue;
+            luaL_unref(L, LUA_REGISTRYINDEX, p->subscriptions[i].ref);
+            p->subscriptions.removeAt(i);
+            break;
+        }
     }
     reg->handle = 0;
     return 0;
@@ -899,4 +1321,411 @@ int LuaEngine::luaPrint(lua_State *L) {
     luaL_pushresult(&b);
     log(pluginOf(L)->manifest.id, "INFO", QString::fromUtf8(lua_tostring(L, -1)));
     return 0;
+}
+int LuaEngine::luaEventsOn(lua_State *L) {
+    Plugin *p = pluginOf(L);
+    const char *name = luaL_checkstring(L, 1);
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    const int event = eventIndex(name);
+    if (event < 0)
+        return luaL_error(L, "events.on: неизвестное событие %s", name);
+    lua_settop(L, 2);
+
+    auto *reg = static_cast<Registration *>(lua_newuserdatauv(L, sizeof(Registration), 0));
+    reg->kind = kRegistrationEvent;
+    reg->handle = p->nextHandle++;
+    luaL_setmetatable(L, kRegistrationMeta);
+
+    lua_pushvalue(L, 2);
+    const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    PluginSubscription s;
+    s.event = event;
+    s.ref = ref;
+    s.handle = reg->handle;
+    p->subscriptions.append(s);
+    return 1;
+}
+
+EditorWidget *LuaEngine::checkBuffer(lua_State *L, int idx) {
+    const auto *ref = static_cast<const BufferRef *>(luaL_checkudata(L, idx, kBufferMeta));
+    EditorWidget *editor = pluginOf(L)->engine->editorById(ref->id);
+    if (!editor)
+        luaL_error(L, "вкладка %d закрыта", ref->id);
+    return editor;
+}
+
+int LuaEngine::luaEditorActive(lua_State *L) {
+    LuaEngine *engine = pluginOf(L)->engine;
+    EditorWidget *editor = engine->m_tabs ? engine->m_tabs->currentEditor() : nullptr;
+    if (editor)
+        pushBuffer(L, editor->id());
+    else
+        lua_pushnil(L);
+    return 1;
+}
+
+int LuaEngine::luaEditorList(lua_State *L) {
+    LuaEngine *engine = pluginOf(L)->engine;
+    lua_newtable(L);
+    if (!engine->m_tabs)
+        return 1;
+    EditorTabs *tabs = engine->m_tabs;
+    lua_Integer n = 0;
+    for (int i = 0; i < tabs->count(); ++i) {
+        auto *editor = qobject_cast<EditorWidget *>(tabs->widget(i));
+        if (!editor)
+            continue;
+        pushBuffer(L, editor->id());
+        lua_rawseti(L, -2, ++n);
+    }
+    return 1;
+}
+
+int LuaEngine::luaEditorGet(lua_State *L) {
+    const lua_Integer id = luaL_checkinteger(L, 1);
+    EditorWidget *editor = (id > 0 && id <= INT_MAX) ? pluginOf(L)->engine->editorById(int(id)) : nullptr;
+    if (editor)
+        pushBuffer(L, editor->id());
+    else
+        lua_pushnil(L);
+    return 1;
+}
+
+int LuaEngine::luaEditorOpen(lua_State *L) {
+    std::size_t len = 0;
+    const char *path = luaL_checklstring(L, 1, &len);
+    LuaEngine *engine = pluginOf(L)->engine;
+    enum class Result { Ok, NoProject, Outside, Failed } result = Result::Failed;
+    char reason[1024] = {};
+    int id = 0;
+    {
+        const QString root = engine->m_projectRoot;
+        QString target = QString::fromUtf8(path, qsizetype(len));
+        QString error;
+        if (root.isEmpty() || !engine->m_tabs) {
+            result = Result::NoProject;
+        } else {
+            if (QDir::isRelativePath(target))
+                target = QDir(root).filePath(target);
+            const QString absolute = QDir::cleanPath(QFileInfo(target).absoluteFilePath());
+            const QString canonical = QFileInfo(absolute).canonicalFilePath();
+            const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
+            if (!insideRoot(absolute, root)) {
+                result = Result::Outside;
+            } else if (canonical.isEmpty()) {
+                error = "нет файла " + absolute;
+            } else if (canonicalRoot.isEmpty() || !insideRoot(canonical, canonicalRoot)) {
+                result = Result::Outside;
+            } else if (QFileInfo(canonical).isDir()) {
+                error = "это папка: " + absolute;
+            } else if (EditorWidget *editor = engine->m_tabs->openEditor(canonical, error)) {
+                id = editor->id();
+                result = Result::Ok;
+            }
+        }
+        const QByteArray utf8 = error.toUtf8();
+        std::snprintf(reason, sizeof reason, "%s", utf8.constData());
+    }
+    if (result == Result::NoProject)
+        return luaL_error(L, "editor.open: нет открытого проекта");
+    if (result == Result::Outside)
+        return luaL_error(L, "editor.open: путь вне проекта: %s", path);
+    if (result == Result::Ok && pluginOf(L)->engine->editorById(id)) {
+        pushBuffer(L, id);
+        return 1;
+    }
+    lua_pushnil(L);
+    lua_pushstring(L, reason[0] ? reason : "не удалось открыть файл");
+    return 2;
+}
+
+int LuaEngine::luaBufferIndex(lua_State *L) {
+    const auto *ref = static_cast<const BufferRef *>(luaL_checkudata(L, 1, kBufferMeta));
+    const char *key = luaL_checkstring(L, 2);
+    lua_pushvalue(L, 2);
+    lua_rawget(L, lua_upvalueindex(1));
+    if (!lua_isnil(L, -1))
+        return 1;
+    lua_pop(L, 1);
+    if (std::strcmp(key, "id") == 0) {
+        lua_pushinteger(L, ref->id);
+        return 1;
+    }
+    const bool isPath = std::strcmp(key, "path") == 0;
+    const bool isDirty = std::strcmp(key, "dirty") == 0;
+    const bool isEol = std::strcmp(key, "eol") == 0;
+    if (!isPath && !isDirty && !isEol) {
+        lua_pushnil(L);
+        return 1;
+    }
+    EditorWidget *editor = checkBuffer(L, 1);
+    if (isDirty) {
+        lua_pushboolean(L, editor->document()->isModified());
+        return 1;
+    }
+    if (isEol) {
+        lua_pushstring(L, editor->isCrlf() ? "\r\n" : "\n");
+        return 1;
+    }
+    int status = LUA_OK;
+    bool empty = true;
+    {
+        const QString filePath = editor->filePath();
+        empty = filePath.isEmpty();
+        if (!empty)
+            status = pushBytes(L, filePath.toUtf8());
+    }
+    if (status != LUA_OK)
+        return lua_error(L);
+    if (empty)
+        lua_pushnil(L);
+    return 1;
+}
+
+int LuaEngine::luaBufferText(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    int status;
+    {
+        status = pushBytes(L, editor->plainText().toUtf8());
+    }
+    if (status != LUA_OK)
+        return lua_error(L);
+    return 1;
+}
+
+int LuaEngine::luaBufferLine(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    const lua_Integer n = luaL_checkinteger(L, 2);
+    const int count = editor->document()->blockCount();
+    if (n < 1 || n > count)
+        return luaL_error(L, "line: строки %I нет, всего строк %d", n, count);
+    int status;
+    {
+        status = pushBytes(L, editor->document()->findBlockByNumber(int(n - 1)).text().toUtf8());
+    }
+    if (status != LUA_OK)
+        return lua_error(L);
+    return 1;
+}
+
+int LuaEngine::luaBufferLineCount(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    lua_pushinteger(L, editor->document()->blockCount());
+    return 1;
+}
+
+int LuaEngine::luaBufferSetText(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    std::size_t len = 0;
+    const char *s = luaL_checklstring(L, 2, &len);
+    {
+        const QString text = normalizeText(s, len);
+        QTextCursor cursor(editor->document());
+        cursor.beginEditBlock();
+        cursor.select(QTextCursor::Document);
+        cursor.insertText(text);
+        cursor.endEditBlock();
+    }
+    return 0;
+}
+
+int LuaEngine::replaceRange(lua_State *L, EditorWidget *editor, int first, bool hasEnd, int textIndex,
+                            const char *name) {
+    const lua_Integer l1 = luaL_checkinteger(L, first);
+    const lua_Integer c1 = luaL_checkinteger(L, first + 1);
+    const lua_Integer l2 = hasEnd ? luaL_checkinteger(L, first + 2) : l1;
+    const lua_Integer c2 = hasEnd ? luaL_checkinteger(L, first + 3) : c1;
+    std::size_t len = 0;
+    const char *s = textIndex ? luaL_checklstring(L, textIndex, &len) : "";
+    int from = 0;
+    int to = 0;
+    bool fromOk;
+    bool toOk;
+    {
+        QTextDocument *doc = editor->document();
+        fromOk = resolvePosition(doc, l1, c1, from);
+        toOk = resolvePosition(doc, l2, c2, to);
+    }
+    if (!fromOk)
+        return luaL_error(L, "%s: позиция %I:%I вне текста", name, l1, c1);
+    if (!toOk)
+        return luaL_error(L, "%s: позиция %I:%I вне текста", name, l2, c2);
+    if (to < from)
+        return luaL_error(L, "%s: конец диапазона %I:%I раньше начала %I:%I", name, l2, c2, l1, c1);
+    {
+        const QString text = normalizeText(s, len);
+        QTextCursor cursor(editor->document());
+        cursor.setPosition(from);
+        cursor.setPosition(to, QTextCursor::KeepAnchor);
+        cursor.insertText(text);
+    }
+    return 0;
+}
+
+int LuaEngine::luaBufferInsert(lua_State *L) {
+    return replaceRange(L, checkBuffer(L, 1), 2, false, 4, "insert");
+}
+
+int LuaEngine::luaBufferReplace(lua_State *L) {
+    return replaceRange(L, checkBuffer(L, 1), 2, true, 6, "replace");
+}
+
+int LuaEngine::luaBufferDelete(lua_State *L) {
+    return replaceRange(L, checkBuffer(L, 1), 2, true, 0, "delete");
+}
+
+int LuaEngine::luaBufferEdit(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+    lua_settop(L, 2);
+    lua_pushcfunction(L, &traceback);
+    lua_insert(L, 2);
+    int status;
+    {
+        QTextCursor cursor(editor->document());
+        cursor.beginEditBlock();
+        status = lua_pcall(L, 0, 0, 2);
+        cursor.endEditBlock();
+    }
+    if (status != LUA_OK)
+        return lua_error(L);
+    return 0;
+}
+
+int LuaEngine::luaBufferCursor(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    lua_Integer line = 1;
+    lua_Integer col = 1;
+    {
+        positionOf(editor->document(), editor->textCursor().position(), line, col);
+    }
+    lua_pushinteger(L, line);
+    lua_pushinteger(L, col);
+    return 2;
+}
+
+int LuaEngine::luaBufferSetCursor(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    const lua_Integer line = luaL_checkinteger(L, 2);
+    const lua_Integer col = luaL_checkinteger(L, 3);
+    int pos = 0;
+    bool ok;
+    {
+        ok = resolvePosition(editor->document(), line, col, pos);
+    }
+    if (!ok)
+        return luaL_error(L, "set_cursor: позиция %I:%I вне текста", line, col);
+    {
+        QTextCursor cursor = editor->textCursor();
+        cursor.setPosition(pos);
+        editor->setTextCursor(cursor);
+        editor->ensureCursorVisible();
+    }
+    return 0;
+}
+
+int LuaEngine::luaBufferSelection(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    bool has;
+    lua_Integer l1 = 0, c1 = 0, l2 = 0, c2 = 0;
+    {
+        const QTextCursor cursor = editor->textCursor();
+        has = cursor.hasSelection();
+        if (has) {
+            positionOf(editor->document(), cursor.selectionStart(), l1, c1);
+            positionOf(editor->document(), cursor.selectionEnd(), l2, c2);
+        }
+    }
+    if (!has) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushinteger(L, l1);
+    lua_pushinteger(L, c1);
+    lua_pushinteger(L, l2);
+    lua_pushinteger(L, c2);
+    return 4;
+}
+
+int LuaEngine::luaBufferSelectedText(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    bool has;
+    int status = LUA_OK;
+    {
+        const QTextCursor cursor = editor->textCursor();
+        has = cursor.hasSelection();
+        if (has) {
+            QString text = cursor.selectedText();
+            text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+            status = pushBytes(L, text.toUtf8());
+        }
+    }
+    if (status != LUA_OK)
+        return lua_error(L);
+    if (!has)
+        lua_pushnil(L);
+    return 1;
+}
+
+int LuaEngine::luaBufferSelect(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    const lua_Integer l1 = luaL_checkinteger(L, 2);
+    const lua_Integer c1 = luaL_checkinteger(L, 3);
+    const lua_Integer l2 = luaL_checkinteger(L, 4);
+    const lua_Integer c2 = luaL_checkinteger(L, 5);
+    int from = 0;
+    int to = 0;
+    bool fromOk;
+    bool toOk;
+    {
+        fromOk = resolvePosition(editor->document(), l1, c1, from);
+        toOk = resolvePosition(editor->document(), l2, c2, to);
+    }
+    if (!fromOk)
+        return luaL_error(L, "select: позиция %I:%I вне текста", l1, c1);
+    if (!toOk)
+        return luaL_error(L, "select: позиция %I:%I вне текста", l2, c2);
+    if (to < from)
+        return luaL_error(L, "select: конец диапазона %I:%I раньше начала %I:%I", l2, c2, l1, c1);
+    {
+        QTextCursor cursor = editor->textCursor();
+        cursor.setPosition(from);
+        cursor.setPosition(to, QTextCursor::KeepAnchor);
+        editor->setTextCursor(cursor);
+        editor->ensureCursorVisible();
+    }
+    return 0;
+}
+
+int LuaEngine::luaBufferSave(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    EditorTabs *tabs = pluginOf(L)->engine->m_tabs;
+    bool ok = false;
+    char reason[1024] = {};
+    {
+        QString error;
+        ok = tabs && tabs->saveBuffer(editor, error);
+        const QByteArray utf8 = error.toUtf8();
+        std::snprintf(reason, sizeof reason, "%s", utf8.constData());
+    }
+    if (ok) {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua_pushnil(L);
+    lua_pushstring(L, reason[0] ? reason : "не удалось сохранить");
+    return 2;
+}
+
+int LuaEngine::luaBufferActivate(lua_State *L) {
+    EditorWidget *editor = checkBuffer(L, 1);
+    if (EditorTabs *tabs = pluginOf(L)->engine->m_tabs)
+        tabs->setCurrentWidget(editor);
+    return 0;
+}
+
+int LuaEngine::luaBufferIsValid(lua_State *L) {
+    const auto *ref = static_cast<const BufferRef *>(luaL_checkudata(L, 1, kBufferMeta));
+    lua_pushboolean(L, pluginOf(L)->engine->editorById(ref->id) != nullptr);
+    return 1;
 }
