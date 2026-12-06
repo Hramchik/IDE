@@ -134,6 +134,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 }
 
 void MainWindow::openFolder(const QString &path) {
+    if (!m_tabs->closeAll())
+        return;
+    m_tabs->removeAll();
     m_project->openFolder(path);
     setWindowTitle(path + " — IDE");
     QSettings settings;

@@ -141,6 +141,8 @@ void TreeSitterHighlighter::onContentsChange(int position, int removed, int adde
 
         m_text = text;
         TSTree *tree = parse(m_tree);
+        if (!tree)
+            return;
         uint32_t count = 0;
         TSRange *ranges = ts_tree_get_changed_ranges(m_tree, tree, &count);
         for (uint32_t i = 0; i < count; ++i) {
@@ -158,7 +160,7 @@ void TreeSitterHighlighter::onContentsChange(int position, int removed, int adde
 }
 
 void TreeSitterHighlighter::requery(int from, int to) {
-    if (!m_query)
+    if (!m_query || !m_tree)
         return;
 
     QTextBlock first = m_document->findBlock(from);

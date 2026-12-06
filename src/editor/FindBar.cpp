@@ -11,6 +11,7 @@
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QTextDocument>
 
 FindBar::FindBar(EditorTabs *tabs, QWidget *parent)
@@ -96,17 +97,41 @@ void FindBar::replaceOne() {
 
 void FindBar::replaceAll() {
     EditorWidget *editor = m_tabs->currentEditor();
-    QString text = m_input->text();
+    const QString text = m_input->text();
     if (!editor || text.isEmpty())
         return;
 
     QTextDocument *doc = editor->document();
-    QTextCursor edit(doc);
-    edit.beginEditBlock();
+    const QString replacement = m_replaceInput->text();
+    const QString source = doc->toPlainText();
+
+    QString result;
+    int last = 0;
     QTextCursor found = doc->find(text, 0);
+    if (found.isNull())
+        return;
     while (!found.isNull()) {
-        found.insertText(m_replaceInput->text());
+        result += source.mid(last, found.selectionStart() - last);
+        result += replacement;
+        last = found.selectionEnd();
         found = doc->find(text, found);
     }
+    result += source.mid(last);
+
+    const int cursorPos = editor->textCursor().position();
+    const int vScroll = editor->verticalScrollBar()->value();
+    const int hScroll = editor->horizontalScrollBar()->value();
+
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    edit.select(QTextCursor::Document);
+    edit.insertText(result);
     edit.endEditBlock();
+
+    QTextCursor c = editor->textCursor();
+    c.setPosition(qMin(cursorPos, int(result.size())));
+    editor->setTextCursor(c);
+
+    editor->verticalScrollBar()->setValue(vScroll);
+    editor->horizontalScrollBar()->setValue(hScroll);
 }

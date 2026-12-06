@@ -130,14 +130,17 @@ endif()
 if(WIN32 AND CMAKE_BUILD_TYPE STREQUAL "Release")
     set(_pf86 "ProgramFiles(x86)")
     find_program(ISCC ISCC
-            HINTS "$ENV{${_pf86}}/Inno Setup 6" "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6"
-            REQUIRED)
+            HINTS "$ENV{${_pf86}}/Inno Setup 6" "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6")
 
-    file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}/bin" INSTALLER_SOURCE_DIR)
-    file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}" INSTALLER_OUTPUT_DIR)
-    configure_file(cmake/installer.iss.in "${CMAKE_BINARY_DIR}/installer.iss" @ONLY)
+    if(ISCC)
+        file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}/bin" INSTALLER_SOURCE_DIR)
+        file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}" INSTALLER_OUTPUT_DIR)
+        configure_file(cmake/installer.iss.in "${CMAKE_BINARY_DIR}/installer.iss" @ONLY)
 
-    add_custom_command(TARGET ide POST_BUILD
-            COMMAND "${ISCC}" /Q "${CMAKE_BINARY_DIR}/installer.iss"
-            COMMENT "Building installer")
+        add_custom_command(TARGET ide POST_BUILD
+                COMMAND "${ISCC}" /Q "${CMAKE_BINARY_DIR}/installer.iss"
+                COMMENT "Building installer")
+    else()
+        message(STATUS "ISCC (Inno Setup 6) не найден — установщик собран не будет")
+    endif()
 endif()

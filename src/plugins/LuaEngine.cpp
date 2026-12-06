@@ -6,6 +6,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QDebug>
 #include <lua.hpp>
 
 LuaEngine::LuaEngine(QObject *parent) : QObject(parent) {

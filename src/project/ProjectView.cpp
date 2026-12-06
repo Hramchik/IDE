@@ -57,8 +57,8 @@ QString ProjectView::askName(const QString &title, const QString &initial) {
     const QString name = QInputDialog::getText(this, title, "Name:", QLineEdit::Normal, initial, &ok).trimmed();
     if (!ok || name.isEmpty())
         return {};
-    if (name.contains('/') || name.contains('\\')) {
-        QMessageBox::warning(this, title, "Имя не может содержать / или \\");
+    if (name == "." || name == ".." || name.contains('/') || name.contains('\\')) {
+        QMessageBox::warning(this, title, "Недопустимое имя");
         return {};
     }
     return name;
@@ -93,7 +93,24 @@ void ProjectView::renamePath(const QString &path) {
         return;
     const QString newPath = info.dir().filePath(name);
     const bool caseOnly = name.compare(info.fileName(), Qt::CaseInsensitive) == 0;
-    if ((!caseOnly && QFileInfo::exists(newPath)) || !QDir().rename(path, newPath)) {
+    if (!caseOnly && QFileInfo::exists(newPath)) {
+        QMessageBox::warning(this, "Rename", "Не удалось переименовать " + info.fileName());
+        return;
+    }
+
+    bool ok = false;
+    if (caseOnly) {
+        QString tmp = newPath + ".tmp";
+        int n = 0;
+        while (QFileInfo::exists(tmp))
+            tmp = newPath + ".tmp" + QString::number(++n);
+        ok = QDir().rename(path, tmp) && QDir().rename(tmp, newPath);
+        if (!ok && QFileInfo::exists(tmp))
+            QDir().rename(tmp, path);
+    } else {
+        ok = QDir().rename(path, newPath);
+    }
+    if (!ok) {
         QMessageBox::warning(this, "Rename", "Не удалось переименовать " + info.fileName());
         return;
     }
