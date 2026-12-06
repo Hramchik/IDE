@@ -14,6 +14,7 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -25,6 +26,22 @@ constexpr int kMaxErrorsPerMinute = 10;
 constexpr int kRestartDelaysMs[] = {1000, 5000, 30000};
 constexpr qint64 kResetAfterMs = 10 * 60 * 1000;
 constexpr qint64 kLogMaxSize = 1024 * 1024;
+constexpr int kMaxExecuteDepth = 16;
+constexpr int kMaxCopyDepth = 32;
+constexpr int kRegistrationCommand = 1;
+constexpr const char *kRegistrationMeta = "ide.registration";
+
+struct Registration {
+    int kind;
+    int handle;
+};
+
+struct ExecuteArgs {
+    lua_State *from;
+    int first;
+    int nargs;
+    int runRef;
+};
 
 Plugin *pluginOf(lua_State *L) {
     return *static_cast<Plugin **>(lua_getextraspace(L));
@@ -86,6 +103,94 @@ int traceback(lua_State *L) {
     return 1;
 }
 
+bool validCommandId(const char *id, std::size_t len) {
+    if (len == 0)
+        return false;
+    for (std::size_t i = 0; i < len; ++i) {
+        const char c = id[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+const char *untransferable(lua_State *L, int idx, int depth) {
+    switch (lua_type(L, idx)) {
+    case LUA_TNIL:
+    case LUA_TBOOLEAN:
+    case LUA_TNUMBER:
+    case LUA_TSTRING:
+        return nullptr;
+    case LUA_TTABLE:
+        break;
+    default:
+        return luaL_typename(L, idx);
+    }
+    if (depth >= kMaxCopyDepth)
+        return "таблицу с вложенностью больше 32 или с циклом";
+    lua_pushnil(L);
+    while (lua_next(L, idx) != 0) {
+        const int top = lua_gettop(L);
+        const char *bad = untransferable(L, top - 1, depth + 1);
+        if (!bad)
+            bad = untransferable(L, top, depth + 1);
+        if (bad) {
+            lua_pop(L, 2);
+            return bad;
+        }
+        lua_pop(L, 1);
+    }
+    return nullptr;
+}
+
+void copyValue(lua_State *from, int idx, lua_State *to) {
+    switch (lua_type(from, idx)) {
+    case LUA_TBOOLEAN:
+        lua_pushboolean(to, lua_toboolean(from, idx));
+        break;
+    case LUA_TNUMBER:
+        if (lua_isinteger(from, idx))
+            lua_pushinteger(to, lua_tointeger(from, idx));
+        else
+            lua_pushnumber(to, lua_tonumber(from, idx));
+        break;
+    case LUA_TSTRING: {
+        std::size_t len = 0;
+        const char *s = lua_tolstring(from, idx, &len);
+        lua_pushlstring(to, s, len);
+        break;
+    }
+    case LUA_TTABLE:
+        luaL_checkstack(to, 4, "commands.execute");
+        lua_newtable(to);
+        lua_pushnil(from);
+        while (lua_next(from, idx) != 0) {
+            const int top = lua_gettop(from);
+            copyValue(from, top - 1, to);
+            copyValue(from, top, to);
+            lua_rawset(to, -3);
+            lua_pop(from, 1);
+        }
+        break;
+    default:
+        lua_pushnil(to);
+        break;
+    }
+}
+
+int executeTrampoline(lua_State *L) {
+    const auto *args = static_cast<const ExecuteArgs *>(lua_touserdata(L, 1));
+    lua_settop(L, 0);
+    luaL_checkstack(L, args->nargs + 4, "commands.execute");
+    lua_rawgeti(L, LUA_REGISTRYINDEX, args->runRef);
+    for (int i = 0; i < args->nargs; ++i)
+        copyValue(args->from, args->first + i, L);
+    lua_call(L, args->nargs, 0);
+    return 0;
+}
+
 }
 
 LuaEngine::LuaEngine(QObject *parent) : QObject(parent) {}
@@ -136,9 +241,16 @@ void LuaEngine::loadAll() {
 
 void LuaEngine::unloadAll() {
     m_shuttingDown = true;
+    ++m_generation;
     for (auto &p : m_plugins)
         unload(*p);
     m_plugins.clear();
+}
+
+void LuaEngine::reloadAll() {
+    unloadAll();
+    m_restart.clear();
+    loadAll();
 }
 
 bool LuaEngine::readManifest(const QString &dir, PluginManifest &m, QString &error) {
@@ -260,13 +372,17 @@ bool LuaEngine::load(const QString &dir) {
         reportError(folder, folder, "manifest.lua: " + error);
         return false;
     }
-    p->path = dir;
-    p->dataPath = pluginDataDir() + "/" + p->manifest.id;
-    p->engine = this;
-    QDir().mkpath(p->dataPath);
-
     const QString id = p->manifest.id;
     const QString name = p->manifest.name;
+    if (std::any_of(m_plugins.begin(), m_plugins.end(),
+                    [&](const auto &other) { return other->manifest.id == id; })) {
+        log(id, "WARN", "уже загружен, повторная загрузка пропущена");
+        return false;
+    }
+    p->path = dir;
+    p->dataPath = pluginDataDir() + "/" + id;
+    p->engine = this;
+    QDir().mkpath(p->dataPath);
 
     lua_State *L = lua_newstate(&pluginAlloc, p.get());
     p->L = L;
@@ -275,7 +391,9 @@ bool LuaEngine::load(const QString &dir) {
     openSandbox(L);
     registerApi(L);
 
+    m_loading = p.get();
     auto fail = [&](const QString &text) {
+        m_loading = nullptr;
         reportError(id, name, text);
         lua_close(L);
         scheduleRestart(id, name, dir);
@@ -300,6 +418,7 @@ bool LuaEngine::load(const QString &dir) {
         return fail("activate: " + error);
 
     p->moduleRef = luaL_ref(L, LUA_REGISTRYINDEX);
+    m_loading = nullptr;
     log(id, "INFO", "загружен, версия " + p->manifest.version);
     m_plugins.push_back(std::move(p));
     return true;
@@ -319,16 +438,18 @@ void LuaEngine::unload(Plugin &p) {
     lua_pop(L, 1);
     lua_close(L);
     p.L = nullptr;
+    p.commands.clear();
     log(p.manifest.id, "INFO", "выгружен");
 }
 
-void LuaEngine::unloadById(const QString &id) {
+bool LuaEngine::unloadInstance(const Plugin *target) {
     auto it = std::find_if(m_plugins.begin(), m_plugins.end(),
-                           [&](const auto &p) { return p->manifest.id == id; });
+                           [&](const auto &p) { return p.get() == target; });
     if (it == m_plugins.end())
-        return;
+        return false;
     unload(**it);
     m_plugins.erase(it);
+    return true;
 }
 
 bool LuaEngine::call(Plugin &p, int nargs, int nresults, QString &error) {
@@ -336,10 +457,14 @@ bool LuaEngine::call(Plugin &p, int nargs, int nresults, QString &error) {
     const int base = lua_gettop(L) - nargs;
     lua_pushcfunction(L, &traceback);
     lua_insert(L, base);
-    p.deadline.setRemainingTime(p.callTimeoutMs);
-    p.inCall = true;
+    const bool outer = !p.inCall;
+    if (outer) {
+        p.deadline.setRemainingTime(p.callTimeoutMs);
+        p.inCall = true;
+    }
     const int status = lua_pcall(L, nargs, nresults, base);
-    p.inCall = false;
+    if (outer)
+        p.inCall = false;
     lua_remove(L, base);
     if (status == LUA_OK)
         return true;
@@ -359,7 +484,7 @@ void LuaEngine::reportError(const QString &id, const QString &name, const QStrin
 
 void LuaEngine::pluginError(Plugin &p, const QString &text) {
     reportError(p.manifest.id, p.manifest.name, text);
-    if (p.failed)
+    if (p.failed || &p == m_loading)
         return;
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
@@ -372,8 +497,11 @@ void LuaEngine::pluginError(Plugin &p, const QString &text) {
     p.failed = true;
     log(p.manifest.id, "ERROR", QString("больше %1 ошибок за минуту").arg(kMaxErrorsPerMinute));
     const QString id = p.manifest.id, name = p.manifest.name, dir = p.path;
-    QTimer::singleShot(0, this, [this, id, name, dir] {
-        unloadById(id);
+    const Plugin *target = &p;
+    const int generation = m_generation;
+    QTimer::singleShot(0, this, [this, target, generation, id, name, dir] {
+        if (generation != m_generation || !unloadInstance(target))
+            return;
         scheduleRestart(id, name, dir);
     });
 }
@@ -396,7 +524,121 @@ void LuaEngine::scheduleRestart(const QString &id, const QString &name, const QS
     const int delay = kRestartDelaysMs[s.attempts++];
     log(id, "WARN", QString("перезапуск через %1 с, попытка %2 из %3")
                         .arg(delay / 1000).arg(s.attempts).arg(maxAttempts));
-    QTimer::singleShot(delay, this, [this, dir] { load(dir); });
+    const int generation = m_generation;
+    QTimer::singleShot(delay, this, [this, generation, dir] {
+        if (generation == m_generation)
+            load(dir);
+    });
+}
+
+bool LuaEngine::findCommand(const QString &id, Plugin *&plugin, qsizetype &index) {
+    auto match = [&](Plugin *p) {
+        if (!p || !p->L || p->failed)
+            return false;
+        const QString prefix = p->manifest.id + ".";
+        if (!id.startsWith(prefix))
+            return false;
+        const QStringView name = QStringView(id).mid(prefix.size());
+        for (qsizetype i = 0; i < p->commands.size(); ++i) {
+            if (p->commands[i].id == name) {
+                plugin = p;
+                index = i;
+                return true;
+            }
+        }
+        return false;
+    };
+    for (auto &p : m_plugins) {
+        if (match(p.get()))
+            return true;
+    }
+    return match(m_loading);
+}
+
+bool LuaEngine::commandEnabled(Plugin &p, int enabledRef, const QString &id) {
+    if (enabledRef == 0)
+        return true;
+    lua_State *L = p.L;
+    QString error;
+    if (!lua_checkstack(L, 4)) {
+        pluginError(p, QString("команда %1: enabled: переполнен стек Lua").arg(id));
+        return false;
+    }
+    lua_rawgeti(L, LUA_REGISTRYINDEX, enabledRef);
+    if (!call(p, 0, 1, error)) {
+        pluginError(p, QString("команда %1: enabled: %2").arg(id, error));
+        return false;
+    }
+    const bool enabled = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    return enabled;
+}
+
+bool LuaEngine::runCommand(Plugin &p, int runRef, lua_State *from, int first, int nargs, QString &error) {
+    lua_State *L = p.L;
+    if (!lua_checkstack(L, nargs + 4)) {
+        error = "переполнен стек Lua";
+        return false;
+    }
+    if (from == L) {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, runRef);
+        for (int i = 0; i < nargs; ++i)
+            lua_pushvalue(L, first + i);
+        return call(p, nargs, 0, error);
+    }
+    ExecuteArgs args{from, first, nargs, runRef};
+    lua_pushcfunction(L, &executeTrampoline);
+    lua_pushlightuserdata(L, &args);
+    return call(p, 1, 0, error);
+}
+
+LuaEngine::ExecResult LuaEngine::executeCommand(const QString &id, lua_State *from, int first, int nargs) {
+    Plugin *target = nullptr;
+    qsizetype index = -1;
+    if (!findCommand(id, target, index))
+        return ExecResult::Missing;
+    if (!commandEnabled(*target, target->commands[index].enabledRef, id))
+        return ExecResult::Disabled;
+    if (!findCommand(id, target, index))
+        return ExecResult::Missing;
+
+    const int runRef = target->commands[index].runRef;
+    QString error;
+    ++m_executeDepth;
+    const bool ok = runCommand(*target, runRef, from, first, nargs, error);
+    --m_executeDepth;
+    if (ok)
+        return ExecResult::Ok;
+    pluginError(*target, QString("команда %1: %2").arg(id, error));
+    return ExecResult::Failed;
+}
+
+QList<PluginMenuEntry> LuaEngine::menuEntries() {
+    QList<PluginMenuEntry> result;
+    for (std::size_t i = 0; i < m_plugins.size(); ++i) {
+        Plugin &p = *m_plugins[i];
+        if (!p.L || p.failed)
+            continue;
+        PluginMenuEntry entry{p.manifest.id, p.manifest.name, {}};
+        const QList<PluginCommand> commands = p.commands;
+        for (const PluginCommand &c : commands) {
+            if (!c.menu)
+                continue;
+            const QString id = p.manifest.id + "." + c.id;
+            entry.commands.append({id, c.title, commandEnabled(p, c.enabledRef, id)});
+        }
+        if (!p.failed)
+            result.append(entry);
+    }
+    return result;
+}
+
+void LuaEngine::executeFromMenu(const QString &id) {
+    const ExecResult result = executeCommand(id, nullptr, 0, 0);
+    if (result == ExecResult::Missing)
+        emit message(QString("Команда %1 не найдена").arg(id));
+    else if (result == ExecResult::Disabled)
+        emit message(QString("Команда %1 сейчас недоступна").arg(id));
 }
 
 void LuaEngine::registerApi(lua_State *L) {
@@ -408,6 +650,13 @@ void LuaEngine::registerApi(lua_State *L) {
     lua_setfield(L, -2, "ui");
 
     lua_newtable(L);
+    lua_pushcfunction(L, &LuaEngine::luaCommandsRegister);
+    lua_setfield(L, -2, "register");
+    lua_pushcfunction(L, &LuaEngine::luaCommandsExecute);
+    lua_setfield(L, -2, "execute");
+    lua_setfield(L, -2, "commands");
+
+    lua_newtable(L);
     for (const char *level : {"info", "warn", "error", "debug"}) {
         const QByteArray upper = QByteArray(level).toUpper();
         lua_pushstring(L, upper.constData());
@@ -417,6 +666,15 @@ void LuaEngine::registerApi(lua_State *L) {
     lua_setfield(L, -2, "log");
 
     lua_setglobal(L, "ide");
+
+    luaL_newmetatable(L, kRegistrationMeta);
+    lua_newtable(L);
+    lua_pushcfunction(L, &LuaEngine::luaRegistrationDispose);
+    lua_setfield(L, -2, "dispose");
+    lua_setfield(L, -2, "__index");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "__metatable");
+    lua_pop(L, 1);
 }
 
 int LuaEngine::luaRequire(lua_State *L) {
@@ -461,8 +719,160 @@ int LuaEngine::luaRequire(lua_State *L) {
 
 int LuaEngine::luaUiMessage(lua_State *L) {
     Plugin *p = pluginOf(L);
-    const QString text = QString::fromUtf8(luaL_checkstring(L, 1));
-    emit p->engine->message(p->manifest.name + ": " + text);
+    std::size_t len = 0;
+    const char *text = luaL_checklstring(L, 1, &len);
+    lua_Integer timeout = 3000;
+    if (!lua_isnoneornil(L, 2)) {
+        luaL_checktype(L, 2, LUA_TTABLE);
+        lua_getfield(L, 2, "level");
+        if (!lua_isnil(L, -1)) {
+            const char *level = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
+            if (std::strcmp(level, "info") != 0 && std::strcmp(level, "warning") != 0
+                && std::strcmp(level, "error") != 0)
+                return luaL_error(L, "ui.message: level должен быть \"info\", \"warning\" или \"error\"");
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "timeout");
+        if (!lua_isnil(L, -1)) {
+            if (!lua_isinteger(L, -1) || lua_tointeger(L, -1) <= 0)
+                return luaL_error(L, "ui.message: timeout должен быть целым числом мс больше 0");
+            timeout = std::min<lua_Integer>(lua_tointeger(L, -1), 3'600'000);
+        }
+        lua_pop(L, 1);
+    }
+    emit p->engine->message(p->manifest.name + ": " + QString::fromUtf8(text, qsizetype(len)), int(timeout));
+    return 0;
+}
+
+int LuaEngine::luaCommandsRegister(lua_State *L) {
+    Plugin *p = pluginOf(L);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    lua_settop(L, 1);
+
+    lua_pushnil(L);
+    while (lua_next(L, 1) != 0) {
+        lua_pop(L, 1);
+        const char *key = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : nullptr;
+        bool known = false;
+        for (const char *field : {"id", "title", "run", "enabled", "menu"}) {
+            if (key && std::strcmp(key, field) == 0)
+                known = true;
+        }
+        if (!known)
+            return luaL_error(L, "commands.register: неизвестное поле %s", key ? key : luaL_typename(L, -1));
+    }
+
+    lua_getfield(L, 1, "id");
+    lua_getfield(L, 1, "title");
+    lua_getfield(L, 1, "run");
+    lua_getfield(L, 1, "enabled");
+    lua_getfield(L, 1, "menu");
+
+    if (lua_type(L, 2) != LUA_TSTRING)
+        return luaL_error(L, "commands.register: поле id: нужна строка");
+    std::size_t idLen = 0;
+    const char *id = lua_tolstring(L, 2, &idLen);
+    if (!validCommandId(id, idLen))
+        return luaL_error(L, "commands.register: поле id: только латинские буквы, цифры, _ и -");
+    if (lua_type(L, 3) != LUA_TSTRING || lua_rawlen(L, 3) == 0)
+        return luaL_error(L, "commands.register: поле title: нужна непустая строка");
+    if (!lua_isfunction(L, 4))
+        return luaL_error(L, "commands.register: поле run: нужна функция");
+    if (!lua_isnil(L, 5) && !lua_isfunction(L, 5))
+        return luaL_error(L, "commands.register: поле enabled: нужна функция");
+    if (!lua_isnil(L, 6) && !lua_isboolean(L, 6))
+        return luaL_error(L, "commands.register: поле menu: нужно true или false");
+
+    bool duplicate = false;
+    {
+        const QString commandId = QString::fromUtf8(id, qsizetype(idLen));
+        duplicate = std::any_of(p->commands.cbegin(), p->commands.cend(),
+                                [&](const PluginCommand &c) { return c.id == commandId; });
+    }
+    if (duplicate)
+        return luaL_error(L, "commands.register: команда %s уже зарегистрирована", id);
+
+    auto *reg = static_cast<Registration *>(lua_newuserdatauv(L, sizeof(Registration), 0));
+    reg->kind = kRegistrationCommand;
+    reg->handle = p->nextHandle++;
+    luaL_setmetatable(L, kRegistrationMeta);
+
+    lua_pushvalue(L, 4);
+    const int runRef = luaL_ref(L, LUA_REGISTRYINDEX);
+    int enabledRef = 0;
+    if (!lua_isnil(L, 5)) {
+        lua_pushvalue(L, 5);
+        enabledRef = luaL_ref(L, LUA_REGISTRYINDEX);
+    }
+
+    {
+        PluginCommand c;
+        c.id = QString::fromUtf8(id, qsizetype(idLen));
+        c.title = QString::fromUtf8(lua_tostring(L, 3));
+        c.runRef = runRef;
+        c.enabledRef = enabledRef;
+        c.menu = lua_isnil(L, 6) || lua_toboolean(L, 6);
+        c.handle = reg->handle;
+        p->commands.append(c);
+    }
+    return 1;
+}
+
+int LuaEngine::luaCommandsExecute(lua_State *L) {
+    Plugin *caller = pluginOf(L);
+    LuaEngine *engine = caller->engine;
+    std::size_t len = 0;
+    const char *id = luaL_checklstring(L, 1, &len);
+    const int nargs = lua_gettop(L) - 1;
+    if (engine->m_executeDepth >= kMaxExecuteDepth)
+        return luaL_error(L, "commands.execute: вложенность вызовов больше %d", kMaxExecuteDepth);
+    luaL_checkstack(L, 2 * kMaxCopyDepth + 8, "commands.execute");
+    for (int i = 0; i < nargs; ++i) {
+        const char *bad = untransferable(L, 2 + i, 0);
+        if (bad)
+            return luaL_error(L, "commands.execute: аргумент %d: нельзя передать %s", 2 + i, bad);
+    }
+
+    ExecResult result;
+    char reason[512] = {};
+    {
+        const QString fullId = QString::fromUtf8(id, qsizetype(len));
+        result = engine->executeCommand(fullId, L, 2, nargs);
+        QString text;
+        if (result == ExecResult::Missing)
+            text = QString("команда %1 не найдена").arg(fullId);
+        else if (result == ExecResult::Disabled)
+            text = QString("команда %1 сейчас недоступна").arg(fullId);
+        else if (result == ExecResult::Failed)
+            text = QString("команда %1 завершилась с ошибкой").arg(fullId);
+        const QByteArray utf8 = text.toUtf8();
+        std::snprintf(reason, sizeof reason, "%s", utf8.constData());
+    }
+
+    if (result == ExecResult::Ok) {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    lua_pushstring(L, reason);
+    return 2;
+}
+
+int LuaEngine::luaRegistrationDispose(lua_State *L) {
+    auto *reg = static_cast<Registration *>(luaL_checkudata(L, 1, kRegistrationMeta));
+    Plugin *p = pluginOf(L);
+    if (reg->kind == kRegistrationCommand) {
+        for (qsizetype i = 0; i < p->commands.size(); ++i) {
+            if (p->commands[i].handle != reg->handle)
+                continue;
+            luaL_unref(L, LUA_REGISTRYINDEX, p->commands[i].runRef);
+            if (p->commands[i].enabledRef != 0)
+                luaL_unref(L, LUA_REGISTRYINDEX, p->commands[i].enabledRef);
+            p->commands.removeAt(i);
+            break;
+        }
+    }
+    reg->handle = 0;
     return 0;
 }
 

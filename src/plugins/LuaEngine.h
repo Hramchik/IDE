@@ -26,6 +26,15 @@ struct PluginManifest {
     QString main = "init.lua";
 };
 
+struct PluginCommand {
+    QString id;
+    QString title;
+    int runRef = 0;
+    int enabledRef = 0;
+    bool menu = true;
+    int handle = 0;
+};
+
 struct Plugin {
     PluginManifest manifest;
     QString path;
@@ -43,6 +52,21 @@ struct Plugin {
 
     QList<qint64> errorTimes;
     bool failed = false;
+
+    QList<PluginCommand> commands;
+    int nextHandle = 1;
+};
+
+struct PluginCommandEntry {
+    QString id;
+    QString title;
+    bool enabled = true;
+};
+
+struct PluginMenuEntry {
+    QString id;
+    QString name;
+    QList<PluginCommandEntry> commands;
 };
 
 class LuaEngine : public QObject {
@@ -58,9 +82,13 @@ public:
 
     void loadAll();
     void unloadAll();
+    void reloadAll();
+
+    QList<PluginMenuEntry> menuEntries();
+    void executeFromMenu(const QString &id);
 
 signals:
-    void message(const QString &text);
+    void message(const QString &text, int timeout = 5000);
 
 private:
     struct RestartState {
@@ -68,13 +96,20 @@ private:
         qint64 lastFailure = 0;
     };
 
+    enum class ExecResult { Ok, Missing, Disabled, Failed };
+
     bool load(const QString &dir);
     void unload(Plugin &p);
-    void unloadById(const QString &id);
+    bool unloadInstance(const Plugin *target);
     bool call(Plugin &p, int nargs, int nresults, QString &error);
     void reportError(const QString &id, const QString &name, const QString &text);
     void pluginError(Plugin &p, const QString &text);
     void scheduleRestart(const QString &id, const QString &name, const QString &dir);
+
+    bool findCommand(const QString &id, Plugin *&plugin, qsizetype &index);
+    bool commandEnabled(Plugin &p, int enabledRef, const QString &id);
+    bool runCommand(Plugin &p, int runRef, lua_State *from, int first, int nargs, QString &error);
+    ExecResult executeCommand(const QString &id, lua_State *from, int first, int nargs);
 
     static bool readManifest(const QString &dir, PluginManifest &m, QString &error);
     static void openSandbox(lua_State *L);
@@ -83,8 +118,14 @@ private:
     static int luaUiMessage(lua_State *L);
     static int luaLog(lua_State *L);
     static int luaPrint(lua_State *L);
+    static int luaCommandsRegister(lua_State *L);
+    static int luaCommandsExecute(lua_State *L);
+    static int luaRegistrationDispose(lua_State *L);
 
     std::vector<std::unique_ptr<Plugin>> m_plugins;
     QHash<QString, RestartState> m_restart;
+    Plugin *m_loading = nullptr;
+    int m_executeDepth = 0;
+    int m_generation = 0;
     bool m_shuttingDown = false;
 };

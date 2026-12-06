@@ -9,6 +9,7 @@ class ProjectView;
 class EditorTabs;
 class QCloseEvent;
 class QLabel;
+class QMenu;
 class QStackedWidget;
 
 class WelcomePage;
@@ -39,6 +40,8 @@ private:
     FindBar *m_findBar = nullptr;
     QWidget *m_editorArea = nullptr;
     LuaEngine *m_lua = nullptr;
+
+    void fillPluginsMenu(QMenu *menu);
 
     void importTheme();
     void applyTheme(const QString &name);

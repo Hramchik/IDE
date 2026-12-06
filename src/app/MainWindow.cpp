@@ -127,9 +127,15 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         showWelcome();
 
     m_lua = new LuaEngine(this);
-    connect(m_lua, &LuaEngine::message, this, [this](const QString &text) {
-        statusBar()->showMessage(text, 5000);
+    connect(m_lua, &LuaEngine::message, this, [this](const QString &text, int timeout) {
+        statusBar()->showMessage(text, timeout);
     });
+
+    QMenu *pluginsMenu = menuBar()->addMenu("&Plugins");
+    connect(pluginsMenu, &QMenu::aboutToShow, this, [this, pluginsMenu] {
+        fillPluginsMenu(pluginsMenu);
+    });
+
     m_lua->loadAll();
 }
 
@@ -197,6 +203,29 @@ void MainWindow::closeProject() {
     m_tabs->removeAll();
     QSettings().remove("project/lastFolder");
     showWelcome();
+}
+
+void MainWindow::fillPluginsMenu(QMenu *menu) {
+    qDeleteAll(menu->findChildren<QMenu *>(Qt::FindDirectChildrenOnly));
+    menu->clear();
+
+    const QList<PluginMenuEntry> entries = m_lua->menuEntries();
+    for (const PluginMenuEntry &entry : entries) {
+        QMenu *pluginMenu = menu->addMenu(entry.name);
+        if (entry.commands.isEmpty())
+            pluginMenu->addAction("Нет команд")->setEnabled(false);
+        for (const PluginCommandEntry &command : entry.commands) {
+            QAction *action = pluginMenu->addAction(command.title);
+            action->setEnabled(command.enabled);
+            const QString id = command.id;
+            connect(action, &QAction::triggered, this, [this, id] { m_lua->executeFromMenu(id); });
+        }
+    }
+
+    if (!entries.isEmpty())
+        menu->addSeparator();
+    QAction *reloadAll = menu->addAction("Перезагрузить все");
+    connect(reloadAll, &QAction::triggered, m_lua, &LuaEngine::reloadAll);
 }
 
 void MainWindow::importTheme() {
