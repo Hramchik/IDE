@@ -14,6 +14,12 @@ public:
 
     bool load(const QString &path);
     bool save();
+
+    bool saveAs(const QString &path);
+    QString displayName() const;
+    void setUntitledName(const QString &name) { m_untitledName = name; }
+    void setFilePath(const QString &path) { m_filePath = path; }
+
     QString filePath() const { return m_filePath; }
 
     bool isCrlf() const { return m_crlf; }
@@ -29,5 +35,6 @@ private:
     QWidget *m_lineNumberArea;
 
     QString m_filePath;
+    QString m_untitledName;
     bool m_crlf = false;
 };

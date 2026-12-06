@@ -10,6 +10,8 @@
 #include <QTextBlock>
 #include <QFile>
 #include <QSaveFile>
+#include <QFileInfo>
+#include <QStringDecoder>
 
 namespace {
 class LineNumberArea : public QWidget {
@@ -98,7 +100,10 @@ bool EditorWidget::load(const QString &path) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         return false;
-    QString text = QString::fromUtf8(file.readAll());
+    QStringDecoder decoder(QStringDecoder::Utf8);
+    QString text = decoder(file.readAll());
+    if (decoder.hasError())
+        return false;
     m_crlf = text.contains(QLatin1String("\r\n"));
     text.replace(QLatin1String("\r\n"), QLatin1String("\n"));
     setPlainText(text);
@@ -119,4 +124,17 @@ bool EditorWidget::save() {
         return false;
     document()->setModified(false);
     return true;
+}
+
+bool EditorWidget::saveAs(const QString &path) {
+    const QString oldPath = m_filePath;
+    m_filePath = path;
+    if (save())
+        return true;
+    m_filePath = oldPath;
+    return false;
+}
+
+QString EditorWidget::displayName() const {
+    return m_filePath.isEmpty() ? m_untitledName : QFileInfo(m_filePath).fileName();
 }

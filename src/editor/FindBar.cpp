@@ -46,7 +46,7 @@ FindBar::FindBar(EditorTabs *tabs, QWidget *parent)
 void FindBar::activate() {
     if (EditorWidget *editor = m_tabs->currentEditor()) {
         QString selected = editor->textCursor().selectedText();
-        if (!selected.isEmpty())
+        if (!selected.isEmpty() && !selected.contains(QChar::ParagraphSeparator))
             m_input->setText(selected);
     }
     show();

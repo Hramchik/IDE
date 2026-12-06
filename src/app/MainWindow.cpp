@@ -38,6 +38,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     QMenu *fileMenu = menuBar()->addMenu("&File");
 
+    QAction *newFileAction = fileMenu->addAction("New File");
+    newFileAction->setShortcut(QKeySequence::New);
+    connect(newFileAction, &QAction::triggered, this, [this] {
+        m_stack->setCurrentWidget(m_editorArea);
+        m_tabs->newFile();
+    });
+
     QAction *openFolderAction = fileMenu->addAction("Open Folder...");
     openFolderAction->setShortcut(QKeySequence("Ctrl+K, Ctrl+O"));
     connect(openFolderAction, &QAction::triggered, this, &MainWindow::chooseFolder);
@@ -46,6 +53,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     saveAction->setShortcut(QKeySequence::Save);
     connect(saveAction, &QAction::triggered, this, [this] {
         m_tabs->saveCurrent();
+    });
+    QAction *saveAsAction = fileMenu->addAction("Save As...");
+    saveAsAction->setShortcut(QKeySequence("Ctrl+Shift+S"));
+    connect(saveAsAction, &QAction::triggered, this, [this] {
+        m_tabs->saveCurrentAs();
     });
 
     QAction *closeProjectAction = fileMenu->addAction("Close Project");
@@ -97,6 +109,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(m_welcome, &WelcomePage::projectSelected, this, &MainWindow::openFolder);
 
     connect(m_project, &ProjectView::fileActivated, m_tabs, &EditorTabs::openFile);
+    connect(m_project, &ProjectView::pathRenamed, m_tabs, &EditorTabs::onPathRenamed);
+    connect(m_project, &ProjectView::pathRemoved, m_tabs, &EditorTabs::onPathRemoved);
 
     m_cursorPos = new QLabel;
     statusBar()->addPermanentWidget(m_cursorPos);
